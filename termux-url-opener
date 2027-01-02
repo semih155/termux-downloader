@@ -1,0 +1,2893 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Termux Otomatik Indirici v3 - Samiullah Dilsuz
+#  - Paylasim modu : bir linki "Paylas > Termux" ile gonderince otomatik calisir (soru sormaz)
+#  - Manuel mod    : terminalde `indir` yaz (ya da argumansiz calistir) -> menu acilir
+REPO_USER="semih155"
+REPO_NAME="termux-downloader"
+BRANCH="main"
+RAW="https://raw.githubusercontent.com/$REPO_USER/$REPO_NAME/$BRANCH"
+
+VERSION_FILE="$HOME/.termux-downloader-version"
+CONF="$HOME/.termux-downloader.conf"
+COL_FILE="$HOME/.termux-downloader-collections"
+FAILED_FILE="$HOME/.termux-downloader-failed.txt"
+rm -f "$HOME/.tt-orphan-seen" 2>/dev/null
+LOGF="$HOME/.termux-downloader-last.log"
+COOKIES_FILE="$HOME/twitter_cookies.txt"
+TIKTOK_COOKIES="$HOME/.tiktok_cookies.txt"
+COOKIE_DIR="$HOME/.termux-downloader-cookies"
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "$0")"
+
+# ---------------------------------------------------------------- ayarlar
+DOWNLOAD_DIR="$HOME/storage/downloads/TermuxIndirilenler"
+RETRIES=4                   # her indirme icin deneme sayisi
+WIFI_ONLY=0                 # 1 = sadece Wi-Fi'de indir
+ARTIST="〖Samiullah Dilsuzょ〗"   # mp3/mp4 isim etiketi (sanatci, besteci, yazar...)
+AUTO_YTDLP_UPDATE=1         # hata olunca yt-dlp'yi guncelle
+SHARE_TYPE=video            # paylasim modunda TikTok turu: video | audio
+MANUAL_TYPE=ask             # manuel link icin: ask | video | audio | both
+COMPAT_MODE=1              # 1 = videolari her telefonda oynayan H.264+AAC mp4 yap
+DEFAULT_QUALITY=360        # kalite menusunde Enter: 360 | 480 | 720 | 1080 | best
+PARALLEL=16                # ayni anda indirilen parca sayisi (hiz)
+ARIA2=0                    # 1 = aria2c ile cok baglantili indirme (pkg install aria2)
+TAG_MEDIA=1                # 1 = indirilen ve kaydedilen dosyalara isim + kapak resmi ekle
+CLEAN_SOURCE=1             # 1 = kanal adi, link ve aciklamayi dosyadan sil
+COVER_ASK=1                # 1 = kapak resmi secili degilse indirmeden once sor
+COVER_SRC=""               # kapak resminin (ya da klasorun) kayitli yolu
+COVER_FILE="$HOME/.termux-downloader-cover.jpg"
+COVER_RESTORE=1            # 1 = telefonda kapak yoksa GitHub'dakini getir
+LIKED_USER=""              # begendiklerim icin TikTok kullanici adi
+[ -f "$CONF" ] && . "$CONF"
+[ "$ARTIST" = "Samiullah Dilsuz" ] && ARTIST="〖Samiullah Dilsuzょ〗"
+case "$RETRIES" in ''|*[!0-9]*) RETRIES=4 ;; esac
+[ "$RETRIES" -lt 1 ] && RETRIES=1
+MUSIC_DIR="$DOWNLOAD_DIR/Muzik"
+
+RAW_INPUT="$1"
+INTERACTIVE=1
+ANY_FAIL=0
+YTDLP_UPDATED=0
+EXTRA_ARGS=()
+LIST_ARGS=()
+V_ARCH=""
+A_ARCH=""
+FORMAT="bestvideo+bestaudio/best"
+PT="download:⬇️  %(progress._percent_str)s | Hız: %(progress._speed_str)s | Kalan: %(progress._eta_str)s"
+
+echo -ne "\033]0;Samiullah Dilsuz - Termux Indirici\007"
+
+# ---------------------------------------------------------------- yardimcilar
+notify() { command -v termux-notification >/dev/null 2>&1 && (timeout 2 termux-notification --title "Termux İndirici - Samiullah Dilsuz" --content "$1" >/dev/null 2>&1 &) ; true; }
+
+cfg_set() {  # cfg_set ANAHTAR DEGER  (dosyaya yazar ve hemen uygular)
+    local k="$1" v="$2"
+    touch "$CONF"
+    grep -v "^$k=" "$CONF" > "$CONF.tmp" 2>/dev/null
+    printf '%s=%q\n' "$k" "$v" >> "$CONF.tmp"
+    mv "$CONF.tmp" "$CONF"
+    printf -v "$k" '%s' "$v"
+    MUSIC_DIR="$DOWNLOAD_DIR/Muzik"
+}
+
+sanitize() { printf '%s' "$1" | tr '/\\:*?"<>|\n' '_________' | sed 's/^[ .]*//; s/[ .]*$//'; }
+
+type_label() {
+    case "$1" in
+        video) echo "Video" ;;
+        audio) echo "Müzik (mp3)" ;;
+        both)  echo "Video + mp3" ;;
+        *)     echo "Her seferinde sor" ;;
+    esac
+}
+
+choose_type() {  # $1=1 ise "her seferinde sor" secenegi de gosterilir -> CHOSEN_TYPE
+    echo "Nasıl indirilsin?"
+    echo "  1) Video (mp4)"
+    echo "  2) Müzik (mp3)"
+    echo "  3) İkisi birden (video + mp3)"
+    [ "$1" = 1 ] && echo "  4) Her seferinde sor"
+    read -r -p "Seçim: " _s
+    case "$_s" in
+        2) CHOSEN_TYPE=audio ;;
+        3) CHOSEN_TYPE=both ;;
+        4) if [ "$1" = 1 ]; then CHOSEN_TYPE=ask; else CHOSEN_TYPE=video; fi ;;
+        *) CHOSEN_TYPE=video ;;
+    esac
+}
+
+pause() { read -r -p "Devam etmek için Enter'a bas..." _; }
+
+# ---------------------------------------------------------------- ag kontrolu
+has_internet() {
+    curl -s -o /dev/null --max-time 5 https://www.gstatic.com/generate_204 2>/dev/null \
+    || curl -s -o /dev/null --max-time 5 https://1.1.1.1 2>/dev/null \
+    || curl -s -o /dev/null --max-time 5 https://github.com 2>/dev/null
+}
+
+wait_for_internet() {  # $1 = en fazla kac saniye beklensin (varsayilan 300)
+    has_internet && return 0
+    local max="${1:-300}" i=0
+    echo "🌐 İnternet yok, bağlantı bekleniyor (en fazla $((max/60)) dk). İndirme gelince kaldığı yerden devam eder..."
+    while [ "$((i*5))" -lt "$max" ]; do
+        sleep 5
+        if has_internet; then echo "✅ Bağlantı geldi."; return 0; fi
+        i=$((i+1))
+    done
+    echo "⚠️ Bağlantı gelmedi, yine de deneniyor..."
+    return 0
+}
+
+wifi_connected() {
+    command -v termux-wifi-connectioninfo >/dev/null 2>&1 || return 0
+    local o
+    o=$(timeout 6 termux-wifi-connectioninfo 2>/dev/null) || return 0
+    [ -z "$o" ] && return 0
+    echo "$o" | grep -q '"supplicant_state": *"COMPLETED"'
+}
+
+wifi_gate() {
+    [ "$WIFI_ONLY" = 1 ] || return 0
+    wifi_connected && return 0
+    echo "📶 Wi-Fi bağlı değil (\"Sadece Wi-Fi\" ayarı açık). 2 dk bekleniyor..."
+    local i=0
+    while [ "$i" -lt 12 ]; do
+        sleep 10
+        wifi_connected && return 0
+        i=$((i+1))
+    done
+    read -r -p "1) Mobil veriyle indir  2) Vazgeç [2]: " _w
+    [ "$_w" = 1 ] && return 0
+    return 1
+}
+
+update_ytdlp() {
+    YTDLP_UPDATED=1
+    echo "⬆️  yt-dlp güncelleniyor..."
+    pip install -U yt-dlp yt-dlp-ejs -q 2>/dev/null || echo "(yt-dlp güncellenemedi, devam ediliyor)"
+}
+
+media_scan() {
+    command -v termux-media-scan >/dev/null 2>&1 || return 0
+    local d
+    d=$(readlink -f "$DOWNLOAD_DIR" 2>/dev/null || echo "$DOWNLOAD_DIR")
+    timeout 20 termux-media-scan -r "$d" >/dev/null 2>&1
+    return 0
+}
+
+
+# Varsayilan kalitenin format karsiligi
+default_fmt() {
+    case "$DEFAULT_QUALITY" in 480|720|1080) vfmt "$DEFAULT_QUALITY" ;; best) vfmt "" ;; *) vfmt 360 ;; esac
+}
+
+# Uyumlu (H.264 + AAC) format secici. $1 = en fazla yukseklik (bos = sinirsiz)
+vfmt() {
+    local h=""
+    [ -n "$1" ] && h="[height<=$1]"
+    if [ "$COMPAT_MODE" = 1 ]; then
+        echo "bestvideo[vcodec^=avc1]${h}+bestaudio[acodec^=mp4a]/best[ext=mp4]${h}/bestvideo${h}+bestaudio/best${h}"
+    else
+        echo "bestvideo${h}+bestaudio/best${h}"
+    fi
+}
+
+# Indirilen videolari kontrol et; H.264/AAC/yuv420p mp4 degilse cevir. $1 = isaret dosyasi (bu islemden sonra olusanlar)
+donustur() {  # GIRDI CIKTI ffmpeg-secenekleri... : tek satirda yuzde gosterir
+    local in="$1" out="$2" sure k v p=0 eski=-1 n bar
+    shift 2
+    sure=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$in" 2>/dev/null | cut -d. -f1)
+    [[ "$sure" =~ ^[0-9]+$ ]] && [ "$sure" -gt 0 ] || sure=1
+    ffmpeg -nostdin -v error -nostats -progress pipe:1 -y -i "$in" -map 0:v:0 -map '0:a:0?' -map_metadata 0 \
+        "$@" -movflags +faststart "$out" </dev/null | while IFS='=' read -r k v; do
+        [ "$k" = out_time_us ] && [[ "$v" =~ ^[0-9]+$ ]] || continue
+        p=$(( v / 10000 / sure )); [ "$p" -gt 100 ] && p=100
+        [ "$p" = "$eski" ] && continue
+        eski=$p
+        if [ -n "$TT_DURUM" ]; then
+            printf '%s|%s\n' "$p" "$(basename "$in")" > "$TT_DURUM"
+        else
+            n=$(( p / 10 )); bar=$(printf '%*s' "$n" '' | sed 's/ /▰/g')$(printf '%*s' $((10 - n)) '' | sed 's/ /▱/g')
+            printf '\r\033[K ⚙ İŞLENİYOR %s %s%%' "$bar" "$p"
+        fi
+    done
+    local rc=${PIPESTATUS[0]}
+    [ -n "$TT_DURUM" ] && rm -f "$TT_DURUM" || echo
+    return "$rc"
+}
+
+fix_one() {  # DOSYA : uyumsuzsa cevirir, son yol FIXED icinde
+    local f="$1" vc ac pf out final ext vopts aopts
+    FIXED="$f"
+    vc=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$f" 2>/dev/null | head -1)
+    [ -z "$vc" ] && return 0
+    ac=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$f" 2>/dev/null | head -1)
+    pf=$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 "$f" 2>/dev/null | head -1)
+    ext="${f##*.}"; ext="${ext,,}"
+    if [ "$vc" = h264 ] && { [ -z "$ac" ] || [ "$ac" = aac ]; } && [ "$pf" = yuv420p ] && [[ "$ext" =~ ^(mp4|m4v|mov)$ ]]; then
+        return 0
+    fi
+    out="${f%.*}.compat.mp4"
+    vopts=(-c:v copy)
+    if [ "$vc" != h264 ] || [ "$pf" != yuv420p ]; then
+        vopts=(-c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    fi
+    aopts=(-c:a copy)
+    if [ -n "$ac" ] && [ "$ac" != aac ]; then aopts=(-c:a aac -b:a 192k); fi
+    if donustur "$f" "$out" "${vopts[@]}" "${aopts[@]}"; then
+        final="${f%.*}.mp4"
+        mv -f "$out" "$final"
+        [ "$f" != "$final" ] && rm -f "$f"
+        FIXED="$final"
+        echo "   ✅ Tamam"
+    else
+        rm -f "$out"
+        echo "   ⚠️  Çevrilemedi, dosya olduğu gibi bırakıldı."
+    fi
+}
+
+fix_compat() {
+    [ "$COMPAT_MODE" = 1 ] || return 0
+    command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1 || return 0
+    [ -f "$1" ] || return 0
+    local f
+    while IFS= read -r -d '' f; do
+        fix_one "$f"
+    done < <(find "$DOWNLOAD_DIR/YouTube" -type f -newer "$1" \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' -o -iname '*.m4v' \) \
+                 -not -name '*.compat.mp4' -not -path "$MUSIC_DIR/*" -print0 2>/dev/null)
+}
+
+# ---------------------------------------------------------------- isim + kapak resmi (etiket)
+set_cover_from() {  # set_cover_from DOSYA  -> COVER_FILE (jpg, en fazla 1080 px genişlik)
+    command -v ffmpeg >/dev/null 2>&1 || { echo "❌ ffmpeg kurulu değil:  pkg install ffmpeg"; return 1; }
+    local tmp="$COVER_FILE.tmp.jpg"
+    if ffmpeg -nostdin -v error -y -i "$1" -frames:v 1 -vf "scale='min(1080,iw)':-2" -q:v 3 -pix_fmt yuvj420p "$tmp" </dev/null 2>/dev/null && [ -s "$tmp" ]; then
+        mv -f "$tmp" "$COVER_FILE"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+cover_src_file() {  # kayıtlı yoldan (dosya ya da klasör) kullanılacak resmi bul
+    local s="$COVER_SRC"
+    [ -n "$s" ] || return 1
+    s="${s/#\~/$HOME}"
+    if [ -d "$s" ]; then
+        ls -t "$s"/*.jpg "$s"/*.jpeg "$s"/*.png "$s"/*.webp "$s"/*.JPG "$s"/*.JPEG "$s"/*.PNG 2>/dev/null | head -1
+    elif [ -f "$s" ]; then
+        echo "$s"
+    else
+        return 1
+    fi
+}
+
+cover_refresh() {  # kayıtlı yoldaki resim değiştiyse kapağı yenile
+    local f
+    f=$(cover_src_file) || return 0
+    [ -n "$f" ] || return 0
+    if [ ! -s "$COVER_FILE" ] || [ "$f" -nt "$COVER_FILE" ]; then set_cover_from "$f"; fi
+    return 0
+}
+
+pick_cover() {  # kapak resminin yolunu al, kaydet ve hatırla
+    local t="$HOME/.termux-downloader-cover.pick" p f old="$COVER_SRC"
+    echo "Resmin (ya da klasörün) tam yolunu yaz. Örnek: /sdcard/Pictures/kapak.jpg"
+    echo "Klasör yazarsan içindeki en yeni resim kullanılır. Yol hep hatırlanır."
+    echo "Boş bırakırsan telefonun dosya seçicisi açılır."
+    read -r -p "Yol: " p
+    p="${p/#\~/$HOME}"
+    if [ -n "$p" ]; then
+        cfg_set COVER_SRC "$p"
+        f=$(cover_src_file)
+        if [ -z "$f" ]; then
+            echo "❌ Bu yolda resim bulunamadı (depolama izni için:  termux-setup-storage)."
+            cfg_set COVER_SRC "$old"
+            return 1
+        fi
+        if set_cover_from "$f"; then
+            echo "✅ Kapak resmi ayarlandı. Yol hatırlanacak: $p"
+            return 0
+        fi
+        echo "❌ Bu dosya resim olarak okunamadı."
+        cfg_set COVER_SRC "$old"
+        return 1
+    fi
+    rm -f "$t"
+    if command -v termux-storage-get >/dev/null 2>&1; then
+        echo "📂 Telefonun dosya seçicisi açılıyor, resmi seç (en fazla 60 sn)..."
+        timeout 60 termux-storage-get "$t" >/dev/null 2>&1
+    fi
+    if [ -s "$t" ] && set_cover_from "$t"; then
+        rm -f "$t"
+        cfg_set COVER_SRC ""
+        echo "✅ Kapak resmi kaydedildi (yol hatırlanmaz, resim kopyalandı)."
+        return 0
+    fi
+    rm -f "$t"
+    echo "❌ Resim seçilmedi. Yolu yazarak da ayarlayabilirsin."
+    return 1
+}
+
+ensure_cover() {  # kapak seçili değilse indirmeden önce sor (oturumda bir kez)
+    cover_refresh
+    cover_restore
+    [ "$TAG_MEDIA" = 1 ] && [ "$COVER_ASK" = 1 ] || return 0
+    [ -s "$COVER_FILE" ] && return 0
+    [ -n "$COVER_ASKED" ] && return 0
+    COVER_ASKED=1
+    local c to=()
+    [ "$INTERACTIVE" = 1 ] || to=(-t 30)
+    echo
+    echo "🖼️  Kapak resmi seçilmemiş. Videolara bu resim eklenir."
+    echo "  1) Resmi seç"
+    echo "  2) Bu seferlik atla"
+    echo "  3) Bir daha sorma"
+    read -r "${to[@]}" -p "Seçim [2]: " c || c=2
+    case "$c" in
+        1) pick_cover && { cfg_set COVER_RESTORE 1; [ "$INTERACTIVE" = 1 ] && cover_upload; } ;;
+        3) cfg_set COVER_ASK 0; echo "Tamam, bir daha sorulmayacak (Ayarlar > Kapak resmi)." ;;
+    esac
+    echo
+    return 0
+}
+
+wake_tut() { command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1; }
+wake_birak() { command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1; }
+wake_ile_calistir() {  # wake_ile_calistir KOMUT [ARG...] : ekran kapalıyken de bitene kadar sürsün, bitince kilidi bıraksın
+    wake_tut
+    "$@"
+    local rc=$?
+    wake_birak
+    return $rc
+}
+
+tag_media() {  # tag_media DOSYA : ismi yaz, kaynak bilgisini sil, kapak resmini göm (video yeniden çevrilmez)
+    [ "$TAG_MEDIA" = 1 ] || return 0
+    case "$1" in */Twitter/*) return 0 ;; esac  # Twitter/X: isim ve kapak hiç eklenmez, olduğu gibi bırakılır
+    command -v ffmpeg >/dev/null 2>&1 || return 0
+    local f="$1" ext tmp cv=0 m=()
+    ext="${f##*.}"; ext="${ext,,}"
+    [ -s "$COVER_FILE" ] && cv=1
+    m=(-metadata "artist=$ARTIST" -metadata "album_artist=$ARTIST" -metadata "composer=$ARTIST" -metadata "author=$ARTIST" -metadata "copyright=$ARTIST")
+    [ "$CLEAN_SOURCE" = 1 ] && m+=(-metadata "comment=" -metadata "description=" -metadata "synopsis=" -metadata "purl=")
+    tmp="${f%.*}.etiket.$ext"
+    case "$ext" in
+        mp4|m4v|mov)
+            if [ "$cv" = 1 ]; then
+                ffmpeg -nostdin -v error -y -i "$f" -i "$COVER_FILE" -map 0:v:0 -map '0:a?' -map 1:v:0 -c copy -disposition:v:1 attached_pic "${m[@]}" -movflags +faststart "$tmp" </dev/null 2>/dev/null
+            else
+                ffmpeg -nostdin -v error -y -i "$f" -map 0:v:0 -map '0:a?' -c copy "${m[@]}" -movflags +faststart "$tmp" </dev/null 2>/dev/null
+            fi ;;
+        mp3)
+            if [ "$cv" = 1 ]; then
+                ffmpeg -nostdin -v error -y -i "$f" -i "$COVER_FILE" -map 0:a:0 -map 1:v:0 -c copy -id3v2_version 3 -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" "${m[@]}" "$tmp" </dev/null 2>/dev/null
+            else
+                ffmpeg -nostdin -v error -y -i "$f" -map 0 -c copy -id3v2_version 3 "${m[@]}" "$tmp" </dev/null 2>/dev/null
+            fi ;;
+        *) return 0 ;;
+    esac
+    if [ $? -eq 0 ] && [ -s "$tmp" ]; then
+        mv -f "$tmp" "$f"
+    else
+        rm -f "$tmp"
+        echo "   ⚠️  Etiketlenemedi, dosya olduğu gibi bırakıldı: $(basename "$f")"
+    fi
+    return 0
+}
+
+tag_new_files() {  # tag_new_files ISARET_DOSYASI : bu işten sonra oluşan dosyaları etiketle
+    [ "$TAG_MEDIA" = 1 ] || return 0
+    command -v ffmpeg >/dev/null 2>&1 || return 0
+    [ -f "$1" ] || return 0
+    local files=() f
+    mapfile -d '' -t files < <(find "$DOWNLOAD_DIR" -type f -newer "$1" \( -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.mp3' \) -not -name '*.compat.mp4' -not -name '*.etiket.*' -not -path '*/Onbellek/*' -print0 2>/dev/null)
+    [ "${#files[@]}" -gt 0 ] || return 0
+    echo "🏷️  İsim ve kapak resmi ekleniyor (${#files[@]} dosya)..."
+    for f in "${files[@]}"; do tag_media "$f"; done
+    return 0
+}
+
+# ---------------------------------------------------------------- yt-dlp + tekrar deneme
+build_common() {
+    COMMON=(--no-warnings --newline --progress
+        --continue --concurrent-fragments "$PARALLEL"
+        --retries 20 --fragment-retries 20
+        --retry-sleep http:exp=1:20 --retry-sleep fragment:exp=1:20
+        --socket-timeout 20
+        --embed-metadata --no-mtime
+        --parse-metadata "${ARTIST}%(x|)s:%(artist)s"
+        --parse-metadata "${ARTIST}%(x|)s:%(album_artist)s")
+    if command -v node >/dev/null 2>&1; then
+        if [ -z "$YT_JS_OK" ]; then
+            if yt-dlp --help 2>/dev/null | grep -q -- '--js-runtimes'; then YT_JS_OK=1; else YT_JS_OK=0; fi
+        fi
+        [ "$YT_JS_OK" = 1 ] && COMMON+=(--js-runtimes node)
+    fi
+    if [ "$ARIA2" = 1 ] && command -v aria2c >/dev/null 2>&1; then
+        COMMON+=(--downloader aria2c --downloader "dash,m3u8:native")
+    fi
+    [ -n "$TT_LISTE" ] && COMMON+=(--print-to-file "after_move:%(filepath)s" "$TT_LISTE")
+    if [ "$TAG_MEDIA" = 1 ] && [ -s "$COVER_FILE" ]; then
+        AUDIO_ARGS=(-x --audio-format mp3 --audio-quality 0)
+    else
+        AUDIO_ARGS=(-x --audio-format mp3 --audio-quality 0 --embed-thumbnail --convert-thumbnails jpg)
+    fi
+}
+
+login_hint() {
+    if grep -qi 'youtube' "$LOGF"; then
+        echo "🔒 YouTube \"bot değilsin\" engeli koydu. Sırayla dene:"
+        echo "   1) VPN'i kapat ya da başka ülkeye geç (VPN IP'leri sık engellenir)"
+        echo "   2) Termux'ta:  pkg install nodejs   (YouTube için gerekebilir)"
+        echo "   3) Manuel menü > Site çerezleri > YouTube (YEDEK hesapla çerez ekle)"
+    elif grep -qi 'tiktok' "$LOGF"; then
+        echo "🔒 TikTok girişi gerekiyor olabilir."
+        echo "   Manuel menü > TikTok hesabı bölümünden sessionid'yi yenile."
+    else
+        echo "🔒 Bu içerik için giriş gerekiyor olabilir."
+        echo "   Manuel menü > Site çerezleri bölümünden o siteye çerez ekle."
+    fi
+}
+
+# Donus kodlari: 0 tamam | 2 Wi-Fi yok/vazgecildi | 4 URL desteklenmiyor | 5 giris gerekiyor | diger: yt-dlp hata kodu
+prog_py_yaz() {  # indirme ilerleme çubuğu (yt-dlp çıktısını okur)
+    cat > "$HOME/.tt-prog.py" <<'TTPROG'
+import sys, os, re, time, threading, shutil
+TTY = sys.stdout.isatty()
+L = threading.Lock()
+G, C, D, K, R0 = "\033[92m", "\033[96m", "\033[2;32m", "\033[1m", "\033[0m"
+S = {"oran": None, "boy": "", "hiz": "", "eta": "", "asama": "HAZIRLANIYOR", "ad": "", "gecmis": [],
+     "n": 0, "k": 0, "bas": time.time(), "son_ciz": 0.0, "son_oran": -10, "dur": False, "toplam": {}}
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+RX = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+RX_OF = re.compile(r"\bof\s+~?\s*(\d[\d.,]*\s*[KMGT]?i?B)")
+RX_AT = re.compile(r"\bat\s+(\d[\d.,]*\s*[KMGT]?i?B/s)")
+RX_ETA = re.compile(r"ETA\s+(\S+)")
+RX_ARIA = re.compile(r"\[#\w+\s+([\d.]+\s*[KMGT]?i?B)/([\d.]+\s*[KMGT]?i?B)\((\d+)%\)(?:.*?DL:([\d.]+\s*[KMGT]?i?B))?(?:.*?ETA:(\S+?))?\]")
+Q = os.environ.get("TT_Q", "")
+ISIM = os.environ.get("TT_JOB", "")
+
+def carpan(x):
+    m = re.match(r"([\d.]+)\s*([KMGT]?)", x.replace(",", "."))
+    return float(m.group(1)) * 1024 ** " KMGT".index(m.group(2) or " ") if m else 0.0
+
+def cubuk(oran, w):
+    d = int(w * min(max(oran, 0), 100) / 100)
+    return G + "▰" * d + D + "▱" * (w - d) + R0
+
+def oku(p):
+    try:
+        with open(p, encoding="utf-8", errors="ignore") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+def blok():
+    en = max(24, min(shutil.get_terminal_size((40, 20)).columns - 1, 34))
+    kes = lambda x, n: x if len(x) <= n else x[:n - 1] + "…"
+    sp = "⣾⣽⣻⢿⡿⣟⣯⣷"[S["k"] % 8]
+    out = []
+    if S["ad"]:
+        out.append(C + "[#] DOSYA : " + R0 + kes(S["ad"], en - 12))
+    out.append(G + K + ">> " + S["asama"] + " " + sp + R0)
+    if S["oran"] is None:
+        if S["boy"]:
+            out.append(C + " İNEN  ▸ " + R0 + S["boy"] + "  " + S["hiz"])
+        out.append(D + "   bekleniyor… %d sn" % (time.time() - S["bas"]) + R0)
+    else:
+        out.append(" " + cubuk(S["oran"], en - 8) + " " + K + "%3d%%" % S["oran"] + R0)
+        h = S["gecmis"][-8:]
+        tepe = max(h) if h else 0
+        graf = "".join("▁▂▃▄▅▆▇█"[int(x / tepe * 7)] for x in h) if tepe else ""
+        out.append(C + " HIZ   ▸ " + R0 + S["hiz"] + " " + G + graf + R0)
+        out.append(C + " İNEN  ▸ " + R0 + kes(S["boy"], en - 9))
+        out.append(C + " KALAN ▸ " + R0 + S["eta"])
+    if Q:
+        ek = []
+        d = oku(os.path.join(Q, "durum"))
+        if d and "|" in d[0]:
+            yuzde, ad = d[0].split("|", 1)
+            try:
+                ek.append(C + " ⚙ İŞLENİYOR " + R0 + cubuk(float(yuzde), 8) + " %s%%" % yuzde)
+            except ValueError:
+                pass
+        isler = sorted(f for f in (os.listdir(os.path.join(Q, "is")) if os.path.isdir(os.path.join(Q, "is")) else [])
+                       if f.endswith(".job") and f != ISIM)
+        for i, f in enumerate(isler[:3]):
+            p = os.path.join(Q, "is", f)
+            satir = oku(p)
+            baslik = oku(p[:-4] + ".ad")
+            ad = baslik[0] if baslik else (re.sub(r"^https?://(www\.)?", "", satir[2]) if len(satir) > 2 else "…")
+            ek.append(D + " [+%d] ░ " % (i + 1) + kes(ad, en - 9) + R0)
+        if len(isler) > 3:
+            ek.append(D + "      … %d tane daha" % (len(isler) - 3) + R0)
+        if ek:
+            out += [D + "─" * en + R0] + ek
+    return out
+
+def sil():
+    if S["n"]:
+        sys.stdout.write("\033[%dA\r\033[J" % S["n"])
+        S["n"] = 0
+
+def ciz(zorla=False):
+    now = time.time()
+    if not TTY or (not zorla and now - S["son_ciz"] < 0.2):
+        return
+    S["son_ciz"] = now
+    S["k"] += 1
+    satirlar = blok()
+    sil()
+    sys.stdout.write("\n".join(satirlar) + "\n")
+    sys.stdout.flush()
+    S["n"] = len(satirlar)
+
+def kalp():
+    while not S["dur"]:
+        time.sleep(0.3)
+        with L:
+            ciz()
+
+def ilerle(oran, boy, hiz, eta):
+    S["oran"], S["boy"], S["hiz"], S["eta"] = oran, boy, hiz, eta
+    v = carpan(hiz)
+    if v:
+        S["gecmis"].append(v)
+        del S["gecmis"][:-8]
+    if not TTY:
+        d = int(oran) // 10 * 10
+        if d != S["son_oran"]:
+            S["son_oran"] = d
+            print("⬇️  %d%%" % int(oran))
+            sys.stdout.flush()
+    ciz()
+
+def duz(s):
+    if "Destination:" in s and s.startswith("[download]"):
+        ad = os.path.basename(s.split("Destination:", 1)[1].strip())
+        ses = ad.rsplit(".", 1)[-1].lower() in ("m4a", "mp3", "opus", "aac", "ogg")
+        S["ad"] = re.sub(r"(\.f[\w-]+)?\.\w+$", "", ad)
+        S["asama"] = "SES ÇEKİLİYOR" if ses else "VİDEO ÇEKİLİYOR"
+        S["oran"], S["gecmis"] = None, []
+        return
+    m = re.match(r"\[download\]\s+([\d.]+\s*[KMGT]?i?B) at\s+(\S+)", s)
+    if m:
+        S["asama"], S["boy"], S["hiz"], S["oran"] = "İNDİRİLİYOR", m.group(1), m.group(2), None
+        return
+    if s.startswith("[") and ("Downloading" in s or "Extracting" in s):
+        S["asama"] = "BİLGİ ALINIYOR"
+    if "Sleeping" in s:
+        S["asama"] = "SİTE BEKLETİYOR"
+        return
+    if TTY and not ("ERROR" in s or "WARNING" in s or "already" in s):
+        return
+    sil()
+    sys.stdout.write(s + "\n")
+    sys.stdout.flush()
+
+def isle(s):
+    s = ANSI.sub("", s).strip()
+    if not s:
+        return
+    m = RX.search(s) if "[download]" in s else None
+    a = RX_ARIA.search(s) if m is None and "[#" in s else None
+    with L:
+        if m:
+            oran = float(m.group(1))
+            of = RX_OF.search(s)
+            top = of.group(1).strip() if of else ""
+            boy = "%.1f / %s" % (carpan(top) * oran / 100 / 1024 ** 2, top) if top.endswith("MiB") else (top or "?")
+            at = RX_AT.search(s)
+            eta = RX_ETA.search(s)
+            ilerle(oran, boy, at.group(1) if at else "...",
+                   eta.group(1) if eta and eta.group(1) != "Unknown" else "--:--")
+        elif a:
+            ilerle(float(a.group(3)), "%s / %s" % (a.group(1), a.group(2)),
+                   (a.group(4) + "/s") if a.group(4) else "...", a.group(5) or "--:--")
+        else:
+            duz(s)
+
+th = threading.Thread(target=kalp, daemon=True)
+th.start()
+tampon = b""
+fd = sys.stdin.fileno()
+while True:
+    try:
+        parca = os.read(fd, 65536)
+    except OSError:
+        break
+    if not parca:
+        break
+    tampon += parca
+    parcalar = re.split(rb"[\r\n]+", tampon)
+    tampon = parcalar.pop()
+    for ham in parcalar:
+        isle(ham.decode("utf-8", "ignore"))
+if tampon.strip():
+    isle(tampon.decode("utf-8", "ignore"))
+S["dur"] = True
+with L:
+    sil()
+    if TTY and S["oran"] is not None and S["oran"] >= 100:
+        print(G + "[✔] İNDİ" + R0 + " %s │ %d sn" % (S["boy"].split("/")[-1].strip(), time.time() - S["bas"]))
+    sys.stdout.flush()
+TTPROG
+}
+
+dl_progress() {  # yt-dlp çıktısını stdin'den okuyup ilerlemeyi çubukla gösterir
+    if command -v python3 >/dev/null 2>&1 && [ -f "$HOME/.tt-prog.py" ]; then
+        TT_Q="$TT_Q" TT_JOB="$TT_JOB" python3 -u "$HOME/.tt-prog.py"
+    else
+        cat
+    fi
+}
+
+ytdlp_retry() {
+    local attempt=1 rc=1 w drops=0
+    build_common
+    prog_py_yaz
+    while [ "$attempt" -le "$RETRIES" ]; do
+        wifi_gate || return 2
+        wait_for_internet
+        [ "$attempt" -gt 1 ] && echo "🔁 Yeniden deneniyor ($attempt/$RETRIES)..."
+        PYTHONUNBUFFERED=1 yt-dlp "${COMMON[@]}" "${EXTRA_ARGS[@]}" "$@" 2>&1 | tee "$LOGF" | dl_progress
+        rc=${PIPESTATUS[0]}
+        [ "$rc" -eq 0 ] && return 0
+        if grep -qi 'Unsupported URL' "$LOGF"; then return 4; fi
+        if grep -Eqi 'log ?in|logged in|sign in|private video|sessionid' "$LOGF"; then
+            login_hint
+            return 5
+        fi
+        if ! has_internet; then
+            drops=$((drops + 1))
+            if [ "$drops" -le 30 ]; then
+                echo "📡 Bağlantı koptu. Gelince kaldığı yerden devam edilecek (kısmi dosya korunuyor)..."
+                wait_for_internet 3600
+                continue
+            fi
+        fi
+        [ "$attempt" -ge "$RETRIES" ] && break
+        if [ "$attempt" -eq 2 ] && [ "$AUTO_YTDLP_UPDATE" = 1 ] && [ "$YTDLP_UPDATED" = 0 ]; then
+            update_ytdlp
+        fi
+        w=$((3 * (1 << (attempt - 1)))); [ "$w" -gt 30 ] && w=30
+        echo "⚠️  Hata (kod $rc). $w sn sonra tekrar denenecek..."
+        sleep "$w"
+        attempt=$((attempt + 1))
+    done
+    return "$rc"
+}
+
+# fetch URL TUR VIDEO_SABLONU SES_SABLONU   (URL "@FILE:yol" ise listeden indirir)
+fetch() {
+    local url="$1" type="$2" vtpl="$3" atpl="$4" rc=0 r2=0
+    local src=("$url") va=() aa=()
+    case "$url" in @FILE:*) src=(-a "${url#@FILE:}") ;; esac
+    [ "$FORMAT" = "AUDIO_ONLY" ] && type=audio
+    if [ "$type" = "video" ] || [ "$type" = "both" ]; then
+        va=()
+        if [ -n "$V_ARCH" ]; then mkdir -p "$(dirname "$V_ARCH")"; va=(--download-archive "$V_ARCH" --ignore-errors); fi
+        local _om="$HOME/.tt-orphan-mark"; touch -d '5 seconds ago' "$_om" 2>/dev/null || touch "$_om"
+        ytdlp_retry "${LIST_ARGS[@]}" "${va[@]}" -f "$FORMAT" --merge-output-format mp4 -o "$vtpl" "${src[@]}"
+        rc=$?
+        [ "$rc" -eq 4 ] && { rm -f "$_om"; return 4; }
+        orphan_duzelt "$_om" "$url" "$FORMAT" "${LIST_ARGS[@]}"
+        rm -f "$_om"
+    fi
+    if [ "$type" = "audio" ] || [ "$type" = "both" ]; then
+        aa=()
+        if [ -n "$A_ARCH" ]; then mkdir -p "$(dirname "$A_ARCH")"; aa=(--download-archive "$A_ARCH" --ignore-errors); fi
+        build_common
+        ytdlp_retry "${LIST_ARGS[@]}" "${aa[@]}" "${AUDIO_ARGS[@]}" -o "$atpl" "${src[@]}"
+        r2=$?
+        [ "$rc" -eq 0 ] && rc=$r2
+    fi
+    return "$rc"
+}
+
+add_failed() { local line="$2|$1"; grep -qxF "$line" "$FAILED_FILE" 2>/dev/null || echo "$line" >> "$FAILED_FILE"; }
+has_audio_video() {  # dosyada hem ses hem gorunu akisi var mi (tam birlesmis mi)
+    command -v ffprobe >/dev/null 2>&1 || return 1
+    local s
+    s=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$1" 2>/dev/null)
+    echo "$s" | grep -q '^video$' && echo "$s" | grep -q '^audio$'
+}
+
+orphan_duzelt() {  # orphan_duzelt MARK_DOSYASI URL FORMAT [LIST_ARGS...]
+    # yt-dlp bazen gorunu+ses parcalarini birlestiremeden format-numarali (Title.f134.mp4 gibi)
+    # yarim bir dosya birakir. Bu fonksiyon: duzgun birlesmis hali varsa fazlalik kopyayi siler;
+    # yoksa (ses eksik) dosyayi SILMEZ, uyarir ve tek seferlik otomatik tekrar indirme dener;
+    # o da olmazsa "basarisiz indirmeler" listesine ekler ki "indir > 3" ile tekrar denenebilsin.
+    local mark="$1" url="$2" fmt="$3" f base ext temiz seen="$HOME/.tt-orphan-seen"
+    shift 3
+    command -v ffprobe >/dev/null 2>&1 || return 0
+    while IFS= read -r -d '' f; do
+        grep -qxF "$f" "$seen" 2>/dev/null && continue
+        [[ "$f" =~ ^(.*)\.f[0-9]+\.([A-Za-z0-9]+)$ ]] || continue
+        base="${BASH_REMATCH[1]}"; ext="${BASH_REMATCH[2]}"
+        temiz="$base.$ext"
+        if [ -f "$temiz" ] && has_audio_video "$temiz"; then
+            rm -f "$f"
+            echo "🧹 Fazladan kopya silindi: $(basename "$f")"
+            continue
+        fi
+        echo "⚠️  $(basename "$base"): görüntü indi ama sesle birleşmedi. Yeniden indiriliyor..."
+        ytdlp_retry "$@" -f "$fmt" --merge-output-format mp4 -o "$base.%(ext)s" "$url" >/dev/null 2>&1
+        if [ -f "$temiz" ] && has_audio_video "$temiz"; then
+            rm -f "$f"
+            echo "✅ Düzeltildi: $(basename "$temiz")"
+        else
+            echo "❌ '$(basename "$base")' sesi eksik kaldı, dosya silinmedi. 'indir > 3) Başarısız indirmeleri tekrar dene' ile tekrar denenecek."
+            add_failed "$url" "video"
+            echo "$f" >> "$seen"
+        fi
+    done < <(find "$DOWNLOAD_DIR" -type f -newer "$mark" \( -iname '*.f[0-9]*.mp4' -o -iname '*.f[0-9]*.mkv' -o -iname '*.f[0-9]*.webm' -o -iname '*.f[0-9]*.m4v' \) -print0 2>/dev/null)
+}
+
+del_failed() {  # URL TUR : inen linki listeden cikar
+    [ -f "$FAILED_FILE" ] || return 0
+    grep -vxF "$2|$1" "$FAILED_FILE" > "$FAILED_FILE.tmp"; mv "$FAILED_FILE.tmp" "$FAILED_FILE"
+}
+fmt_kaydet() {  # URL BICIM : secilen kaliteyi hatirla
+    [ -n "$2" ] || return 0
+    fmt_oku "$1" >/dev/null || printf '%s\t%s\n' "$1" "$2" >> "$FAILED_FILE.fmt"
+}
+fmt_oku() { [ -f "$FAILED_FILE.fmt" ] && awk -F'\t' -v u="$1" '$1==u{print $2; f=1; exit} END{exit !f}' "$FAILED_FILE.fmt"; }
+
+finish_job() {  # finish_job RC URL TUR ETIKET
+    local rc="$1" url="$2" type="$3" label="$4"
+    if [ "$QUEUE" = 1 ]; then
+        isleme_ekle
+    else
+        [ "$type" != "audio" ] && fix_compat "$JOB_MARK"
+        tag_new_files "$JOB_MARK"
+        media_scan
+    fi
+    if [ "$rc" -eq 0 ]; then del_failed "$url" "$type"; notify "$label tamamlandı ✅"; return 0; fi
+    ANY_FAIL=1
+    add_failed "$url" "$type"
+    if [ "$rc" -eq 5 ]; then notify "$label: giriş gerekiyor ⚠️"; echo "📌 Link saklandı: indir > 3 ile tekrar indirebilirsin."; return "$rc"; fi
+    notify "$label indirilemedi ❌"
+    echo "❌ İndirilemedi. Link 'başarısızlar' listesine eklendi (manuel menüden tekrar denenebilir)."
+    return "$rc"
+}
+
+# ---------------------------------------------------------------- kalite menusu
+quality_menu() {
+    [ -n "$Q_FORMAT" ] && { FORMAT="$Q_FORMAT"; return 0; }
+    echo "  1) 360p"
+    echo "  2) 480p"
+    echo "  3) 720p"
+    echo "  4) 1080p"
+    echo "  5) En yüksek kalite (best)"
+    echo "  6) Sadece ses (mp3)"
+    local dq="${DEFAULT_QUALITY}p"; [ "$DEFAULT_QUALITY" = best ] && dq="en yüksek"
+    read -r -p "Seçim (1-6, Enter = $dq): " secim
+    case "$secim" in
+        1) FORMAT="$(vfmt 360)" ;;
+        2) FORMAT="$(vfmt 480)" ;;
+        3) FORMAT="$(vfmt 720)" ;;
+        4) FORMAT="$(vfmt 1080)" ;;
+        5) FORMAT="$(vfmt "")" ;;
+        6) FORMAT="AUDIO_ONLY" ;;
+        *) FORMAT="$(default_fmt)" ;;
+    esac
+}
+
+get_format_for_url() {
+    local url="$1" duration dur_int
+    FORMAT="$(vfmt "")"
+    [ -n "$Q_FORMAT" ] && { FORMAT="$Q_FORMAT"; return 0; }
+    [ "$QUEUE" = 1 ] && return 0
+    [ "$INTERACTIVE" = 1 ] || return 0
+    duration=$(timeout 40 yt-dlp --no-warnings --socket-timeout 15 "${EXTRA_ARGS[@]}" --print duration "$url" 2>/dev/null | tail -1)
+    if [[ "$duration" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        dur_int=${duration%.*}
+        if [ "$dur_int" -gt 300 ]; then
+            echo
+            echo "⏱  Video uzunluğu: $((dur_int/60)) dk $((dur_int%60)) sn (5 dakikadan uzun)"
+            echo "Hangi kalitede indirmek istersin?"
+            quality_menu
+        fi
+    fi
+}
+
+use_cookies() {  # use_cookies ANAHTAR  (tiktok, twitter, youtube, facebook, alan.adi)
+    EXTRA_ARGS=()
+    local f="$COOKIE_DIR/$1.txt"
+    if [ ! -f "$f" ]; then
+        case "$1" in
+            tiktok)  f="$TIKTOK_COOKIES" ;;
+            twitter) f="$COOKIES_FILE" ;;
+        esac
+    fi
+    [ -f "$f" ] && EXTRA_ARGS=(--cookies "$f")
+    return 0
+}
+
+# ---------------------------------------------------------------- TikTok koleksiyonlari
+col_id_from_url() { local u="${1%%\?*}"; u="${u%/}"; echo "${u##*-}"; }
+col_name_from_url() {
+    local u="${1%%\?*}" n
+    u="${u%/}"; n="${u##*/}"; n="${n%-*}"
+    python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.argv[1]))' "$n" 2>/dev/null || echo "$n"
+}
+col_field() {  # col_field ID ALAN_NO
+    [ -f "$COL_FILE" ] || return 0
+    awk -F'|' -v id="$1" -v f="$2" '$1==id{print $f; exit}' "$COL_FILE"
+}
+col_remove() { [ -f "$COL_FILE" ] && { grep -v "^$1|" "$COL_FILE" > "$COL_FILE.tmp"; mv "$COL_FILE.tmp" "$COL_FILE"; }; return 0; }
+col_save() {  # ID AD URL TUR
+    col_remove "$1"
+    printf '%s|%s|%s|%s\n' "$1" "$(printf '%s' "$2" | tr '|' '_')" "$3" "$4" >> "$COL_FILE"
+}
+col_set_type() { awk -F'|' -v OFS='|' -v id="$1" -v t="$2" '$1==id{$4=t}1' "$COL_FILE" > "$COL_FILE.tmp" && mv "$COL_FILE.tmp" "$COL_FILE"; }
+
+# yt-dlp koleksiyonu desteklemezse: TikTok'un kendi web servisinden video listesini cek (yedek yontem)
+collection_list_fallback() {  # ID COOKIE_DOSYASI CIKTI_DOSYASI
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys, json, urllib.request, urllib.parse
+cid, cj, out = sys.argv[1:4]
+ck = []
+try:
+    for line in open(cj):
+        if line.startswith('#') or not line.strip():
+            continue
+        p = line.rstrip('\n').split('\t')
+        if len(p) >= 7:
+            ck.append(p[5] + '=' + p[6])
+except Exception:
+    pass
+hdr = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Referer": "https://www.tiktok.com/",
+    "Cookie": "; ".join(ck),
+}
+urls, seen, cursor = [], set(), 0
+for _ in range(300):
+    q = urllib.parse.urlencode({"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc",
+                                "collectionId": cid, "count": "30", "cursor": str(cursor), "sourceType": "113"})
+    try:
+        req = urllib.request.Request("https://www.tiktok.com/api/collection/item_list/?" + q, headers=hdr)
+        d = json.loads(urllib.request.urlopen(req, timeout=20).read().decode() or "{}")
+    except Exception as e:
+        print("TikTok servis hatası:", e, file=sys.stderr)
+        break
+    items = d.get("itemList") or []
+    for it in items:
+        vid = it.get("id")
+        au = (it.get("author") or {}).get("uniqueId") or "_"
+        if vid and vid not in seen:
+            seen.add(vid)
+            urls.append("https://www.tiktok.com/@%s/video/%s" % (au, vid))
+    if not d.get("hasMore") or not items:
+        break
+    nc = d.get("cursor")
+    if nc is None or str(nc) == str(cursor):
+        break
+    cursor = nc
+open(out, "w").write("\n".join(urls) + ("\n" if urls else ""))
+print(len(urls))
+PY
+}
+
+job_collection() {  # URL TUR
+    local url="$1" type="$2" id name sname adet rc lf n
+    id=$(col_id_from_url "$url")
+    name=$(col_field "$id" 2)
+    [ -z "$name" ] && name=$(col_name_from_url "$url")
+    [ -z "$name" ] && name="Koleksiyon"
+    sname=$(sanitize "$name")
+    [ -z "$sname" ] && sname="Koleksiyon"
+    echo ">> TikTok koleksiyonu: $name  [$(type_label "$type")]"
+    notify "TikTok koleksiyonu indiriliyor: $name"
+    use_cookies tiktok
+    [ -f "$TIKTOK_COOKIES" ] || echo "ℹ️  TikTok girişi yok; özel klasörler için manuel menüden giriş yap."
+    FORMAT="best/bestvideo+bestaudio"
+    LIST_ARGS=()
+    if [ "$INTERACTIVE" = 1 ]; then
+        read -r -p "Kaç video indirilsin? (hepsi için Enter): " adet
+        if [[ "$adet" =~ ^[0-9]+$ ]] && [ "$adet" -gt 0 ]; then LIST_ARGS+=(--playlist-end "$adet"); fi
+    fi
+    V_ARCH="$DOWNLOAD_DIR/TikTok/Koleksiyonlar/$sname/.indirilenler.txt"
+    A_ARCH="$MUSIC_DIR/TikTok/$sname/.indirilenler.txt"
+    local vtpl="$DOWNLOAD_DIR/TikTok/Koleksiyonlar/$sname/%(upload_date)s - %(title).60s.%(ext)s"
+    local atpl="$MUSIC_DIR/TikTok/$sname/%(title).80s.%(ext)s"
+    fetch "$url" "$type" "$vtpl" "$atpl"; rc=$?
+    if [ "$rc" -eq 4 ]; then
+        echo "ℹ️  yt-dlp bu koleksiyon linkini tanımadı, TikTok servisinden liste çekiliyor..."
+        lf="$HOME/.termux-downloader-list.txt"
+        n=$(collection_list_fallback "$id" "$TIKTOK_COOKIES" "$lf" 2>&1 | tail -1)
+        if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ]; then
+            echo "📃 $n video bulundu."
+            fetch "@FILE:$lf" "$type" "$vtpl" "$atpl"; rc=$?
+        else
+            echo "❌ Koleksiyon listesi alınamadı. TikTok girişini (sessionid) yenile ve tekrar dene."
+            rc=5
+        fi
+    fi
+    V_ARCH=""; A_ARCH=""
+    finish_job "$rc" "$url" "$type" "Koleksiyon"
+}
+
+job_profile() {  # URL TUR
+    local url="$1" type="$2" adet sira only_new arch rc
+    LIST_ARGS=()
+    FORMAT="best/bestvideo+bestaudio"
+    echo ">> TikTok PROFİL tespit edildi. [$(type_label "$type")]"
+    V_ARCH="$DOWNLOAD_DIR/TikTok/indirilenler.txt"
+    A_ARCH="$MUSIC_DIR/TikTok/indirilenler.txt"
+    use_cookies tiktok
+    if [ "$INTERACTIVE" = 1 ]; then
+        echo
+        read -r -p "Kaç video indirmek istersin? (hepsi için Enter'a bas): " adet
+        echo
+        echo "Hangi sıradan indirilsin?"
+        echo "  1) Yeni videolardan eskiye doğru (varsayılan)"
+        echo "  2) Eski videolardan yeniye doğru"
+        read -r -p "Seçim (1-2): " sira
+        if [[ "$adet" =~ ^[0-9]+$ ]] && [ "$adet" -gt 0 ]; then LIST_ARGS+=(--playlist-end "$adet"); fi
+        [ "$sira" = "2" ] && LIST_ARGS+=(--playlist-reverse)
+        arch="$V_ARCH"; [ "$type" = "audio" ] && arch="$A_ARCH"
+        if [ "$sira" != "2" ] && [ -s "$arch" ]; then
+            read -r -p "Sadece yeni videolar indirilsin mi? (daha önce indirilene gelince dur) (e/H): " only_new
+            case "$only_new" in e|E|evet) LIST_ARGS+=(--break-on-existing) ;; esac
+        fi
+    fi
+    notify "TikTok profili toplu indiriliyor..."
+    fetch "$url" "$type" \
+        "$DOWNLOAD_DIR/TikTok/%(uploader)s/%(upload_date)s - %(title).60s.%(ext)s" \
+        "$MUSIC_DIR/TikTok/%(uploader)s/%(upload_date)s - %(title).60s.%(ext)s"
+    rc=$?
+    V_ARCH=""; A_ARCH=""
+    finish_job "$rc" "$url" "$type" "TikTok profili"
+}
+
+# ---------------------------------------------------------------- ana is akisi
+process_url() {  # URL TUR
+    local url="$1" type="$2" rc=0 SITE
+    ensure_cover
+    EXTRA_ARGS=(); LIST_ARGS=(); V_ARCH=""; A_ARCH=""
+    JOB_MARK="$HOME/.termux-downloader-mark"; touch -d '3 seconds ago' "$JOB_MARK" 2>/dev/null || touch "$JOB_MARK"
+    if echo "$url" | grep -Eq 'tiktok\.com/@[^/]+/collection/'; then
+        job_collection "$url" "$type"; return $?
+    elif echo "$url" | grep -Eq 'tiktok\.com/@[^/]+/?($|\?)'; then
+        job_profile "$url" "$type"; return $?
+    elif echo "$url" | grep -Eq 'tiktok\.com'; then
+        echo ">> TikTok - en yüksek kalitede indiriliyor... [$(type_label "$type")]"
+        notify "TikTok indiriliyor..."
+        use_cookies tiktok
+        FORMAT="best/bestvideo+bestaudio"
+        fetch "$url" "$type" "$DOWNLOAD_DIR/TikTok/%(title).80s.%(ext)s" "$MUSIC_DIR/TikTok/%(title).80s.%(ext)s"; rc=$?
+        finish_job "$rc" "$url" "$type" "TikTok"
+    elif echo "$url" | grep -Eq 'facebook\.com|fb\.watch'; then
+        echo ">> Facebook - en yüksek kalitede indiriliyor... [$(type_label "$type")]"
+        notify "Facebook indiriliyor..."
+        use_cookies facebook
+        FORMAT="$(vfmt "")"
+        fetch "$url" "$type" "$DOWNLOAD_DIR/Facebook/%(title).80s.%(ext)s" "$MUSIC_DIR/Facebook/%(title).80s.%(ext)s"; rc=$?
+        finish_job "$rc" "$url" "$type" "Facebook"
+    elif echo "$url" | grep -Eq 'twitter\.com|x\.com'; then
+        echo ">> Twitter/X [$(type_label "$type")]"
+        notify "Twitter/X indiriliyor..."
+        use_cookies twitter
+        FORMAT="$(vfmt "")"
+        [ "$type" != "audio" ] && get_format_for_url "$url"
+        fetch "$url" "$type" "$DOWNLOAD_DIR/Twitter/%(uploader)s - %(title).60s.%(ext)s" "$MUSIC_DIR/Twitter/%(uploader)s - %(title).60s.%(ext)s"; rc=$?
+        finish_job "$rc" "$url" "$type" "Twitter/X"
+    elif echo "$url" | grep -Eq 'youtube\.com|youtu\.be'; then
+        echo ">> YouTube [$(type_label "$type")]"
+        FORMAT="$(default_fmt)"
+        if [ "$type" != "audio" ] && [ "$INTERACTIVE" = 1 ]; then quality_menu; fi
+        [ "$FORMAT" = "AUDIO_ONLY" ] && type=audio
+        notify "YouTube indiriliyor..."
+        use_cookies youtube
+        EXTRA_ARGS+=(-4)
+        fetch "$url" "$type" "$DOWNLOAD_DIR/YouTube/%(title).80s.%(ext)s" "$MUSIC_DIR/YouTube/%(title).80s.%(ext)s"; rc=$?
+        finish_job "$rc" "$url" "$type" "YouTube"
+    else
+        echo ">> Genel site [$(type_label "$type")]"
+        notify "Video indiriliyor..."
+        SITE=$(echo "$url" | sed -E 's~^https?://(www\.)?([^/?#]+).*~\2~')
+        use_cookies "$SITE"
+        FORMAT="$(vfmt "")"
+        [ "$type" != "audio" ] && get_format_for_url "$url"
+        [ "$FORMAT" = "AUDIO_ONLY" ] && type=audio
+        fetch "$url" "$type" "$DOWNLOAD_DIR/$SITE/%(title).80s.%(ext)s" "$MUSIC_DIR/$SITE/%(title).80s.%(ext)s"; rc=$?
+        finish_job "$rc" "$url" "$type" "İndirme"
+    fi
+    return $?
+}
+
+extract_url() {
+    local u
+    u=$(printf '%s\n' "$1" | grep -oE 'https?://[^[:space:]]+' | head -1)
+    [ -z "$u" ] && u="$1"
+    printf '%s' "$u"
+}
+
+# ---------------------------------------------------------------- guncelleme
+install_copies() {  # calisan scripti hem ~/bin (Paylas menusu) hem ~/.shortcuts icine koy
+    local d
+    mkdir -p "$HOME/bin" "$HOME/.shortcuts"
+    for d in "$HOME/bin/termux-url-opener" "$HOME/.shortcuts/termux-url-opener"; do
+        if [ "$(readlink -f "$d" 2>/dev/null)" != "$SELF" ]; then
+            cp "$SELF" "$d.tmp" && mv "$d.tmp" "$d" && chmod +x "$d"
+        fi
+    done
+    ln -sf "$HOME/bin/termux-url-opener" "$HOME/bin/indir"
+    [ -n "$PREFIX" ] && ln -sf "$HOME/bin/termux-url-opener" "$PREFIX/bin/indir"
+}
+
+check_update() {  # $1=force
+    command -v curl >/dev/null 2>&1 || return 0
+    local LAST_CHECK_FILE="$HOME/.termux-downloader-lastcheck" NOW LAST_CHECK REMOTE_VERSION LOCAL_VERSION
+    NOW=$(date +%s)
+    LAST_CHECK=$(cat "$LAST_CHECK_FILE" 2>/dev/null || echo 0)
+    if [ "$1" != "force" ] && [ $((NOW - LAST_CHECK)) -lt 86400 ]; then return 0; fi
+    echo "$NOW" > "$LAST_CHECK_FILE"
+    REMOTE_VERSION=$(curl -sL --max-time 4 "$RAW/VERSION" 2>/dev/null || echo "")
+    [ -z "$REMOTE_VERSION" ] && return 0
+    LOCAL_VERSION=$(cat "$VERSION_FILE" 2>/dev/null || echo "0")
+    if [ "$REMOTE_VERSION" != "$LOCAL_VERSION" ] && [ "$(printf '%s\n%s\n' "$LOCAL_VERSION" "$REMOTE_VERSION" | sort -V | tail -1)" = "$REMOTE_VERSION" ]; then
+        echo "🔄 Güncelleme bulundu ($LOCAL_VERSION -> $REMOTE_VERSION)..."
+        if curl -sL --max-time 30 "$RAW/termux-url-opener" -o "$SELF.tmp" && head -1 "$SELF.tmp" | grep -q '^#!'; then
+            mv "$SELF.tmp" "$SELF"; chmod +x "$SELF"
+            echo "$REMOTE_VERSION" > "$VERSION_FILE"
+            SELF="$SELF" install_copies
+            echo "✅ Güncellendi, yeniden başlatılıyor..."
+            exec bash "$SELF" ${RAW_INPUT:+"$RAW_INPUT"}
+        else
+            rm -f "$SELF.tmp"
+        fi
+    elif [ "$1" = "force" ]; then
+        echo "✅ Script güncel: v$LOCAL_VERSION (GitHub'daki sürüm: v$REMOTE_VERSION)"
+    fi
+}
+
+# ---------------------------------------------------------------- kapak resmi GitHub'da
+cover_restore() {  # telefonda kapak yoksa repodaki kapak.jpg'yi geri getir
+    [ -s "$COVER_FILE" ] && return 0
+    [ "$COVER_RESTORE" = 1 ] || return 0
+    local t="$COVER_FILE.indir"
+    if curl -fsSL --max-time 10 "$RAW/kapak.jpg" -o "$t" 2>/dev/null && [ -s "$t" ] && [ "$(head -c 2 "$t" | od -An -tx1 | tr -d ' ')" = ffd8 ]; then
+        mv -f "$t" "$COVER_FILE"; echo "🖼️  Kapak resmi GitHub'dan geri getirildi."
+    fi
+    rm -f "$t"
+}
+
+cover_upload() {  # seçili kapağı repoya kapak.jpg olarak yaz
+    local c token
+    read -r -p "Bu kapağı GitHub'a da yükleyeyim mi? Repo herkese açık. (e/H): " c
+    case "$c" in e|E|evet) ;; *) return 0 ;; esac
+    echo "GitHub token (yazarken görünmez, kaydedilmez):"
+    read -r -s token; echo
+    token=$(printf '%s' "$token" | tr -d ' \r\n')
+    [ -n "$token" ] || { echo "Token boş, yüklenmedi."; return 0; }
+    TT_TOKEN="$token" python3 - "https://api.github.com/repos/$REPO_USER/$REPO_NAME/contents/kapak.jpg" "$COVER_FILE" "$BRANCH" <<'PY'
+import base64, json, os, sys, urllib.request, urllib.error
+url, yol, dal = sys.argv[1:4]
+hdr = {"Authorization": "Bearer " + os.environ["TT_TOKEN"], "Accept": "application/vnd.github+json"}
+def istek(u, veri=None):
+    r = urllib.request.Request(u, data=veri, headers=hdr, method="PUT" if veri else "GET")
+    with urllib.request.urlopen(r, timeout=30) as y:
+        return json.load(y)
+try:
+    govde = {"message": "Kapak resmi güncellendi", "branch": dal,
+             "content": base64.b64encode(open(yol, "rb").read()).decode()}
+    try:
+        govde["sha"] = istek(url + "?ref=" + dal)["sha"]
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    istek(url, json.dumps(govde).encode())
+    print("✅ Kapak GitHub'a yüklendi.")
+except Exception as e:
+    print("❌ Yüklenemedi:", e)
+PY
+}
+
+# ---------------------------------------------------------------- begendiklerim
+begeni_listesi() {  # KULLANICI ADET(0=hepsi) COOKIE CIKTI
+    python3 - "$@" <<'PY'
+import json, re, sys, time, urllib.parse, urllib.request
+ad, adet, cj, out = sys.argv[1:5]
+adet = int(adet)
+ck = {}
+try:
+    for s in open(cj):
+        p = s.rstrip("\n").removeprefix("#HttpOnly_").split("\t")
+        if len(p) >= 7 and "tiktok" in p[0]:
+            ck[p[5]] = p[6]
+except OSError:
+    pass
+if "sessionid" not in ck:
+    sys.exit("Giriş çerezi yok. Menü 4 ile giriş yap.")
+hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+       "Referer": "https://www.tiktok.com/", "Cookie": "; ".join(f"{k}={v}" for k, v in ck.items())}
+def al(u):
+    with urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=20) as r:
+        return r.read().decode("utf-8", "replace")
+try:
+    sayfa = al("https://www.tiktok.com/@" + urllib.parse.quote(ad))
+    m = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', sayfa, re.S)
+    sec = json.loads(m.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]["secUid"]
+except Exception as e:
+    sys.exit(f"Profil okunamadı, kullanıcı adını kontrol et ({type(e).__name__}).")
+urls, gorulen, cursor = [], set(), "0"
+for _ in range(500):
+    q = urllib.parse.urlencode({"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc",
+                                "secUid": sec, "count": "20", "cursor": cursor})
+    try:
+        d = json.loads(al("https://www.tiktok.com/api/favorite/item_list/?" + q) or "{}")
+    except Exception as e:
+        print(f"⚠️  Liste yarıda kaldı ({type(e).__name__}).", file=sys.stderr)
+        break
+    for it in d.get("itemList") or []:
+        vid = it.get("id")
+        if vid and vid not in gorulen:
+            gorulen.add(vid)
+            urls.append("https://www.tiktok.com/@%s/video/%s" % ((it.get("author") or {}).get("uniqueId") or "_", vid))
+    yeni = str(d.get("cursor", ""))
+    if (adet and len(urls) >= adet) or not d.get("hasMore") or not yeni or yeni == cursor:
+        break
+    cursor = yeni
+    time.sleep(0.5)
+if adet:
+    urls = urls[:adet]
+if not urls:
+    sys.exit("Liste boş geldi. Girişi yenile; TikTok isteği engellemiş de olabilir.")
+open(out, "w").write("\n".join(urls) + "\n")
+print(f"📃 {len(urls)} beğenilen video bulundu (en son beğenilenden eskiye).")
+PY
+}
+
+menu_liked() {
+    local ad="$LIKED_USER" v adet type rc liste="$HOME/.termux-downloader-liked.txt"
+    echo
+    echo "── Beğendiklerim ──"
+    if [ -n "$ad" ]; then
+        read -r -p "TikTok kullanıcı adı [$ad]: " v
+    else
+        read -r -p "TikTok kullanıcı adın (@ olmadan): " v
+    fi
+    ad="${v:-$ad}"
+    ad=$(printf '%s' "${ad#@}" | tr -cd 'A-Za-z0-9._')
+    [ -n "$ad" ] || return
+    echo "  1) Son 20   2) Son 50   3) Hepsi   0) Geri"
+    read -r -p "Seçim [1]: " v
+    case "$v" in ""|1) adet=20 ;; 2) adet=50 ;; 3) adet=0 ;; *) return ;; esac
+    begeni_listesi "$ad" "$adet" "$TIKTOK_COOKIES" "$liste" || { pause; return; }
+    cfg_set LIKED_USER "$ad"
+    choose_type 0; type="$CHOSEN_TYPE"
+    INTERACTIVE=1
+    ensure_cover
+    use_cookies tiktok
+    EXTRA_ARGS=(); LIST_ARGS=()
+    JOB_MARK="$HOME/.termux-downloader-mark"; touch -d '3 seconds ago' "$JOB_MARK" 2>/dev/null || touch "$JOB_MARK"
+    FORMAT="best/bestvideo+bestaudio"
+    V_ARCH="$DOWNLOAD_DIR/TikTok/Begendiklerim/.indirilenler.txt"
+    A_ARCH="$MUSIC_DIR/TikTok/Begendiklerim/.indirilenler.txt"
+    echo "Daha önce inenler atlanacak."
+    fetch "@FILE:$liste" "$type" \
+        "$DOWNLOAD_DIR/TikTok/Begendiklerim/%(uploader)s - %(title).50s [%(id)s].%(ext)s" \
+        "$MUSIC_DIR/TikTok/Begendiklerim/%(uploader)s - %(title).50s [%(id)s].%(ext)s"
+    rc=$?
+    V_ARCH=""; A_ARCH=""
+    [ "$type" != audio ] && fix_compat "$JOB_MARK"
+    tag_new_files "$JOB_MARK"
+    media_scan
+    if [ "$rc" = 0 ]; then echo "✅ Bitti."; notify "Beğenilenler tamamlandı ✅"
+    else echo "⚠️  Bazıları inmedi. Aynı seçeneği tekrar çalıştırırsan yalnızca eksikler denenir."; fi
+    pause
+}
+
+# ---------------------------------------------------------------- yedekle / geri yukle
+YEDEK_DOSYALARI=(.termux-downloader.conf .termux-downloader-collections .termux-downloader-failed.txt
+    .termux-downloader-cover.jpg .tiktok_cookies.txt twitter_cookies.txt .termux-downloader-cookies)
+
+openssl_hazir() {
+    command -v openssl >/dev/null 2>&1 && return 0
+    pkg install -y openssl-tool && command -v openssl >/dev/null 2>&1
+}
+
+yedek_al() {
+    local p p2 f var=() d="$HOME/storage/downloads" out
+    openssl_hazir || { echo "❌ openssl kurulamadı."; return 1; }
+    [ -d "$d" ] || { echo "❌ Depolama izni yok:  termux-setup-storage"; return 1; }
+    for f in "${YEDEK_DOSYALARI[@]}"; do [ -e "$HOME/$f" ] && var+=("$f"); done
+    [ "${#var[@]}" -gt 0 ] || { echo "Yedeklenecek bir şey yok."; return 1; }
+    read -r -s -p "Yedek parolası (en az 8 karakter): " p; echo
+    [ "${#p}" -ge 8 ] || { echo "❌ Parola çok kısa."; return 1; }
+    read -r -s -p "Parola tekrar: " p2; echo
+    [ "$p" = "$p2" ] || { echo "❌ Parolalar aynı değil."; return 1; }
+    out="$d/termux-downloader-yedek-$(date +%Y%m%d-%H%M%S).enc"
+    if ( set -o pipefail; tar -C "$HOME" -czf - "${var[@]}" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass fd:3 -out "$out" 3<<<"$p" ); then
+        echo "✅ Yedek: $out"
+        echo "⚠️  Telefonu sıfırlamadan önce bu dosyayı bilgisayara ya da Drive'a kopyala. Sıfırlama Download'ı da siler."
+        echo "   Telegram oturumu yedekte yok."
+    else
+        rm -f "$out"; echo "❌ Yedek alınamadı."; return 1
+    fi
+}
+
+yedek_yukle() {
+    local f p v t ad
+    openssl_hazir || { echo "❌ openssl kurulamadı."; return 1; }
+    f=$(ls -t "$HOME"/storage/downloads/termux-downloader-yedek-*.enc 2>/dev/null | head -1)
+    read -r -p "Yedek dosyası [${f:-yolunu yaz}]: " v
+    f="${v:-$f}"; f="${f/#\~/$HOME}"
+    [ -f "$f" ] || { echo "❌ Dosya bulunamadı."; return 1; }
+    read -r -s -p "Yedek parolası: " p; echo
+    t=$(mktemp -d) || return 1
+    if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass fd:3 -in "$f" -out "$t/y.tgz" 3<<<"$p" 2>/dev/null || ! tar -tzf "$t/y.tgz" >/dev/null 2>&1; then
+        rm -rf "$t"; echo "❌ Parola yanlış ya da dosya bozuk."; return 1
+    fi
+    # yalnizca beklenen dosyalar, baglanti (symlink) yok
+    while IFS= read -r ad; do
+        case "$ad" in
+            *..*) ;;
+            .termux-downloader.conf|.termux-downloader-collections|.termux-downloader-failed.txt|.termux-downloader-cover.jpg|.tiktok_cookies.txt|twitter_cookies.txt|.termux-downloader-cookies/*) continue ;;
+        esac
+        rm -rf "$t"; echo "❌ Yedekte beklenmeyen dosya var, yüklenmedi."; return 1
+    done < <(tar -tzf "$t/y.tgz")
+    if tar -tvzf "$t/y.tgz" | grep -qv '^[-d]'; then rm -rf "$t"; echo "❌ Yedekte bağlantı dosyası var, yüklenmedi."; return 1; fi
+    tar -C "$HOME" -xzf "$t/y.tgz"; rm -rf "$t"
+    echo "✅ Geri yüklendi. Yeniden açılıyor..."
+    pause
+    exec bash "$SELF"
+}
+
+menu_backup() {
+    local v
+    echo
+    echo "── Yedekle / geri yükle ──"
+    echo "  1) Yedek al   2) Geri yükle   0) Geri"
+    read -r -p "Seçim: " v
+    case "$v" in 1) yedek_al; pause ;; 2) yedek_yukle; pause ;; esac
+}
+
+# ---------------------------------------------------------------- saglik kontrolu
+menu_health() {
+    local k c pkgs=() pips=() depo=0 v
+    echo
+    echo "── Sağlık kontrolü ──"
+    for k in python3:python ffmpeg:ffmpeg ffprobe:ffmpeg curl:curl node:nodejs aria2c:aria2 openssl:openssl-tool termux-notification:termux-api; do
+        c=${k%%:*}
+        if command -v "$c" >/dev/null 2>&1; then echo "  ✅ $c"
+        else echo "  ❌ $c"; case " ${pkgs[*]} " in *" ${k#*:} "*) ;; *) pkgs+=("${k#*:}") ;; esac; fi
+    done
+    if command -v yt-dlp >/dev/null 2>&1; then echo "  ✅ yt-dlp $(yt-dlp --version 2>/dev/null)"
+    else echo "  ❌ yt-dlp"; pips+=(yt-dlp); fi
+    command -v ffmpeg >/dev/null 2>&1 && echo "     $(ffmpeg -version 2>/dev/null | head -1 | cut -c1-40)"
+    for k in yt_dlp_ejs:yt-dlp-ejs telethon:telethon; do
+        if python3 -c "import ${k%:*}" >/dev/null 2>&1; then echo "  ✅ ${k#*:}"; else echo "  ❌ ${k#*:}"; pips+=("${k#*:}"); fi
+    done
+    if [ -w "$HOME/storage/downloads" ]; then echo "  ✅ Depolama izni"; else echo "  ❌ Depolama izni"; depo=1; fi
+    if command -v termux-battery-status >/dev/null 2>&1 && timeout 8 termux-battery-status >/dev/null 2>&1; then echo "  ✅ Termux:API uygulaması"
+    else echo "  ⚠️  Termux:API uygulaması yanıt vermiyor (Termux ile aynı kaynaktan kur)"; fi
+    if command -v su >/dev/null 2>&1 && [ "$(timeout 20 su -c 'id -u' 2>/dev/null)" = 0 ]; then echo "  ✅ Root"
+    else echo "  ➖ Root yok (yalnızca önbellekten kaydetme için gerekli)"; fi
+    if [ "${#pkgs[@]}" = 0 ] && [ "${#pips[@]}" = 0 ] && [ "$depo" = 0 ]; then echo "Her şey tamam."; pause; return; fi
+    read -r -p "Eksikler kurulsun mu? (E/h): " v
+    case "$v" in h|H) return ;; esac
+    [ "${#pkgs[@]}" -gt 0 ] && pkg install -y "${pkgs[@]}"
+    [ "${#pips[@]}" -gt 0 ] && pip install -U "${pips[@]}"
+    [ "$depo" = 1 ] && termux-setup-storage
+    echo "Bitti. Kontrol için seçeneği tekrar aç."
+    pause
+}
+
+# ---------------------------------------------------------------- paylasim sirasi
+KUYRUK="$HOME/.tt-kuyruk"
+
+kuyruk_kilitle() {  # 0 = bu pencere indirici oldu
+    local pid
+    mkdir "$KUYRUK/kilit" 2>/dev/null && { echo $$ > "$KUYRUK/kilit/pid"; return 0; }
+    pid=$(cat "$KUYRUK/kilit/pid" 2>/dev/null)
+    [ -n "$pid" ] || { sleep 1; pid=$(cat "$KUYRUK/kilit/pid" 2>/dev/null); }
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -Eaq 'termux-url-opener|indir' "/proc/$pid/cmdline" 2>/dev/null; then return 1; fi
+    rm -rf "$KUYRUK/kilit"
+    mkdir "$KUYRUK/kilit" 2>/dev/null && { echo $$ > "$KUYRUK/kilit/pid"; return 0; }
+    return 1
+}
+
+ilk_dosya() { local f; for f in "$1"/*$2; do [ -e "$f" ] && { echo "$f"; return 0; }; done; return 1; }
+
+isleme_ekle() {  # inen dosyalari arka plan islemesine ver
+    local f
+    [ -f "$TT_LISTE" ] || return 0
+    while IFS= read -r f; do
+        [ -f "$f" ] && printf '%s\n' "$f" > "$KUYRUK/isle/$(date +%s%N).is"
+    done < "$TT_LISTE"
+    : > "$TT_LISTE"
+}
+
+isleyici() {  # arkada sirayla: donustur (yalniz YouTube) + isim/kapak + galeri
+    local t f
+    TT_DURUM="$KUYRUK/durum"
+    while true; do
+        t=$(ilk_dosya "$KUYRUK/isle" .is) || { sleep 1; continue; }
+        f=$(cat "$t")
+        if [ -f "$f" ]; then
+            FIXED="$f"
+            case "$f" in
+                "$DOWNLOAD_DIR"/YouTube/*.mp3) ;;
+                "$DOWNLOAD_DIR"/YouTube/*)
+                    [ "$COMPAT_MODE" = 1 ] && command -v ffprobe >/dev/null 2>&1 && fix_one "$f" ;;
+            esac
+            tag_media "$FIXED"
+            media_scan
+        fi
+        rm -f "$t"
+    done
+}
+
+isleyiciyi_durdur() {
+    [ -n "$ISCI" ] || return 0
+    pkill -P "$ISCI" 2>/dev/null
+    kill "$ISCI" 2>/dev/null
+    ISCI=""
+    rm -f "$KUYRUK/durum"
+}
+
+kuyruk_calistir() {
+    local job type url no=0 kalan yuzde rc indi=0 inmedi=0 yt_engel=0
+    command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+    trap 'isleyiciyi_durdur; rm -rf "$KUYRUK/kilit"; command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock; exit 130' INT TERM HUP
+    isleyici </dev/null >"$KUYRUK/isle.log" 2>&1 &
+    ISCI=$!
+    QUEUE=1; TT_Q="$KUYRUK"; COVER_ASKED=1
+    TT_LISTE="$KUYRUK/inen.txt"; : > "$TT_LISTE"
+    while true; do
+        if job=$(ilk_dosya "$KUYRUK/is" .job); then
+            { read -r type; read -r Q_FORMAT; read -r url; } < "$job"
+            no=$((no + 1))
+            kalan=$(ls "$KUYRUK/is"/*.job 2>/dev/null | wc -l)
+            TT_JOB="${job##*/}"
+            echo
+            printf '\033[92m▓▓▓ DILSUZ // DOWNLOADER ▓▓▓\n────────────────────────────\n'
+            printf '[#] HEDEF : %s\n' "$(printf '%s' "$url" | sed -E 's~^https?://(www\.)?([^/?#]+).*~\2~')"
+            printf '[#] SIRA  : %02d/%02d\033[0m\n' "$no" $((no + kalan - 1))
+            INTERACTIVE=1
+            if [ "$yt_engel" = 1 ] && echo "$url" | grep -Eq 'youtube\.com|youtu\.be'; then
+                echo "⏭  YouTube engeli sürüyor, denenmeden saklandı."
+                add_failed "$url" "$type"; ANY_FAIL=1; rc=5
+            else
+                process_url "$url" "$type"; rc=$?
+                if [ "$rc" = 5 ] && grep -qi 'not a bot' "$LOGF" 2>/dev/null; then yt_engel=1; fi
+            fi
+            if [ "$rc" = 0 ]; then indi=$((indi + 1)); else inmedi=$((inmedi + 1)); fmt_kaydet "$url" "$Q_FORMAT"; fi
+            isleme_ekle
+            rm -f "$job" "${job%.job}.ad"
+        elif ilk_dosya "$KUYRUK/isle" .is >/dev/null; then
+            yuzde=$(cut -d'|' -f1 "$KUYRUK/durum" 2>/dev/null)
+            printf '\r\033[K\033[96m ⚙ İŞLENİYOR %s%%\033[0m' "${yuzde:-…}"
+            sleep 1
+        else
+            rm -rf "$KUYRUK/kilit"
+            # kilit birakilirken yeni paylasim gelmis olabilir
+            if ilk_dosya "$KUYRUK/is" .job >/dev/null && kuyruk_kilitle; then continue; fi
+            break
+        fi
+    done
+    isleyiciyi_durdur
+    trap - INT TERM HUP
+    command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
+    echo
+    printf '\033[92m[✔] %s indi\033[0m, %s inmedi\n' "$indi" "$inmedi"
+    [ "$inmedi" -gt 0 ] && echo "📌 İnmeyenler saklandı: indir > 3"
+    QUEUE=""; TT_Q=""; TT_LISTE=""; TT_JOB=""; Q_FORMAT=""; COVER_ASKED=""
+}
+
+kuyruk_paylas() {  # URL TUR : soruyu simdi sor, siraya ekle
+    local url="$1" type="$2" q="" job ad f
+    mkdir -p "$KUYRUK/is" "$KUYRUK/isle"
+    ensure_cover
+    EXTRA_ARGS=()
+    if [ "$type" != audio ]; then
+        if echo "$url" | grep -Eq 'youtube\.com|youtu\.be'; then
+            echo ">> YouTube"; quality_menu; q="$FORMAT"
+        elif ! echo "$url" | grep -Eq 'tiktok\.com|facebook\.com|fb\.watch'; then
+            if echo "$url" | grep -Eq 'twitter\.com|x\.com'; then use_cookies twitter
+            else use_cookies "$(echo "$url" | sed -E 's~^https?://(www\.)?([^/?#]+).*~\2~')"; fi
+            get_format_for_url "$url"; q="$FORMAT"
+        fi
+    fi
+    job=""
+    for f in "$KUYRUK/is"/*.job; do
+        [ -e "$f" ] && [ "$(sed -n 3p "$f")" = "$url" ] && job="$f"
+    done
+    if [ -z "$job" ]; then
+        job="$KUYRUK/is/$(date +%s%N).job"
+        printf '%s\n%s\n%s\n' "$type" "$q" "$url" > "$job.tmp" && mv "$job.tmp" "$job"
+    fi
+    if kuyruk_kilitle; then
+        kuyruk_calistir
+        if [ "$ANY_FAIL" = 1 ]; then echo; pause; else sleep 2; fi
+    else
+        echo "✅ Sıraya eklendi ($(ls "$KUYRUK/is"/*.job 2>/dev/null | wc -l). sırada). İlk ekranda inecek."
+        sleep 1
+    fi
+}
+
+# ---------------------------------------------------------------- menuler
+banner() {
+    echo "══════════════════════════════════════"
+    echo "   TERMUX OTOMATİK İNDİRİCİ"
+    echo "   v$(cat "$VERSION_FILE" 2>/dev/null || echo 3.0.0)"
+    echo "   Geliştirici: Samiullah Dilsuz"
+    echo "══════════════════════════════════════"
+}
+
+menu_link() {
+    local in url type
+    read -r -p "Link (yapıştır): " in
+    url=$(extract_url "$in")
+    [ -z "$url" ] && return
+    if is_tg_url "$url"; then wake_ile_calistir telegram_mode "$url"; echo; pause; return; fi
+    type="$MANUAL_TYPE"
+    local cid
+    cid=$(col_id_from_url "$url")
+    if echo "$url" | grep -Eq 'tiktok\.com/@[^/]+/collection/'; then
+        local saved; saved=$(col_field "$cid" 4)
+        [ -n "$saved" ] && type="$saved"
+    fi
+    if [ "$type" = "ask" ] || [ -z "$type" ]; then choose_type 0; type="$CHOSEN_TYPE"; fi
+    INTERACTIVE=1
+    wake_ile_calistir process_url "$url" "$type"
+    echo; pause
+}
+
+col_actions() {  # "id|ad|url|tur"
+    local id name url ctype
+    IFS='|' read -r id name url ctype <<< "$1"
+    while true; do
+        echo
+        echo "── $name  [$(type_label "$ctype")] ──"
+        echo "  1) İndir"
+        echo "  2) Türü değiştir (hatırlanır)"
+        echo "  3) Listeden sil"
+        echo "  0) Geri"
+        read -r -p "Seçim: " s
+        case "$s" in
+            1)
+                local t="$ctype"
+                if [ "$t" = "ask" ]; then
+                    choose_type 0; t="$CHOSEN_TYPE"
+                    read -r -p "Bu klasör için hep böyle olsun mu? (e/H): " k
+                    case "$k" in e|E|evet) col_set_type "$id" "$t"; ctype="$t" ;; esac
+                fi
+                INTERACTIVE=1
+                process_url "$url" "$t"
+                echo; pause ;;
+            2)
+                choose_type 1; col_set_type "$id" "$CHOSEN_TYPE"; ctype="$CHOSEN_TYPE"
+                echo "✅ Kaydedildi: $(type_label "$ctype")" ;;
+            3)
+                read -r -p "Silinsin mi? (e/H): " k
+                case "$k" in e|E|evet) col_remove "$id"; return ;; esac ;;
+            0|"") return ;;
+        esac
+    done
+}
+
+col_add_interactive() {
+    echo
+    echo "TikTok'ta: Profil > Kaydedilenler (yer imi) > klasörü aç > Paylaş > Bağlantıyı kopyala"
+    local in url id name
+    read -r -p "Klasör linki: " in
+    url=$(extract_url "$in")
+    if ! echo "$url" | grep -Eq 'tiktok\.com/@[^/]+/collection/'; then
+        echo "❌ Bu bir TikTok klasör (collection) linki gibi görünmüyor."; return
+    fi
+    id=$(col_id_from_url "$url")
+    name=$(col_name_from_url "$url")
+    read -r -p "Klasör adı [$name]: " in
+    [ -n "$in" ] && name="$in"
+    choose_type 1
+    col_save "$id" "$name" "$url" "$CHOSEN_TYPE"
+    echo "✅ Eklendi: $name  [$(type_label "$CHOSEN_TYPE")]"
+}
+
+menu_collections() {
+    while true; do
+        echo
+        echo "── TikTok kayıtlı klasörlerim ──"
+        local n=0 id name url ctype
+        if [ -s "$COL_FILE" ]; then
+            while IFS='|' read -r id name url ctype; do
+                n=$((n+1)); printf '  %d) %s  [%s]\n' "$n" "$name" "$(type_label "$ctype")"
+            done < "$COL_FILE"
+        else
+            echo "  (henüz klasör eklenmemiş)"
+        fi
+        echo "  a) Klasör ekle"
+        echo "  0) Geri"
+        read -r -p "Seçim: " s
+        case "$s" in
+            0|"") return ;;
+            a|A) col_add_interactive ;;
+            *)
+                if [[ "$s" =~ ^[0-9]+$ ]] && [ "$s" -ge 1 ] && [ "$s" -le "$n" ]; then
+                    col_actions "$(sed -n "${s}p" "$COL_FILE")"
+                fi ;;
+        esac
+    done
+}
+
+menu_tiktok_login() {
+    while true; do
+        echo
+        echo "── TikTok hesabı ──"
+        if [ -f "$TIKTOK_COOKIES" ]; then echo "Durum: ✅ giriş bilgisi kayıtlı"; else echo "Durum: ❌ giriş yok"; fi
+        echo "  1) sessionid yapıştır (giriş yap)"
+        echo "  2) cookies.txt dosyasından al (dosya yolu)"
+        echo "  3) Çıkış yap (kayıtlı bilgiyi sil)"
+        echo "  4) sessionid nasıl bulunur?"
+        echo "  0) Geri"
+        read -r -p "Seçim: " s
+        case "$s" in
+            1)
+                read -r -p "sessionid: " sid
+                sid=$(printf '%s' "$sid" | tr -d ' "'"'"'\r\n')
+                if [[ "$sid" =~ ^[A-Za-z0-9%_-]{20,}$ ]]; then
+                    local exp=$(( $(date +%s) + 31536000 ))
+                    {
+                        printf '# Netscape HTTP Cookie File\n'
+                        printf '.tiktok.com\tTRUE\t/\tTRUE\t%s\tsessionid\t%s\n' "$exp" "$sid"
+                        printf '.tiktok.com\tTRUE\t/\tTRUE\t%s\tsessionid_ss\t%s\n' "$exp" "$sid"
+                    } > "$TIKTOK_COOKIES"
+                    chmod 600 "$TIKTOK_COOKIES"
+                    echo "✅ Kaydedildi."
+                else
+                    echo "❌ Geçersiz görünüyor (en az 20 harf/rakam olmalı)."
+                fi ;;
+            2)
+                read -r -p "cookies.txt yolu: " f
+                f="${f/#\~/$HOME}"
+                if [ -f "$f" ]; then cp "$f" "$TIKTOK_COOKIES" && chmod 600 "$TIKTOK_COOKIES" && echo "✅ Kaydedildi."; else echo "❌ Dosya bulunamadı."; fi ;;
+            3) rm -f "$TIKTOK_COOKIES"; echo "✅ Silindi." ;;
+            4)
+                echo
+                echo "1) Telefonda/bilgisayarda tarayıcıdan tiktok.com'a gir ve hesabına giriş yap."
+                echo "2) Bilgisayar Chrome: F12 > Application > Cookies > https://www.tiktok.com"
+                echo "   listesinden 'sessionid' satırının Value değerini kopyala."
+                echo "   (Telefonda: Kiwi Browser ya da 'Cookie Editor' eklentisiyle aynısı.)"
+                echo "3) Yukarıdaki 1. seçenekle buraya yapıştır."
+                echo "⚠️  sessionid, hesabına giriş anahtarıdır. Kimseyle paylaşma."
+                echo "   Şifreni bu script hiçbir zaman istemez." ;;
+            0|"") return ;;
+        esac
+    done
+}
+
+onoff() { [ "$1" = 1 ] && echo "açık" || echo "kapalı"; }
+
+menu_settings() {
+    while true; do
+        echo
+        echo "── Ayarlar ──"
+        echo "  1) İndirme klasörü            : $DOWNLOAD_DIR"
+        echo "  2) Tekrar deneme sayısı       : $RETRIES"
+        echo "  3) Sadece Wi-Fi'de indir      : $(onoff "$WIFI_ONLY")"
+        echo "  4) Paylaş modunda TikTok türü : $(type_label "$SHARE_TYPE")"
+        echo "  5) Manuel link türü           : $(type_label "$MANUAL_TYPE")"
+        echo "  6) Sanatçı adı (etiket)       : $ARTIST"
+        echo "  7) yt-dlp otomatik güncelleme : $(onoff "$AUTO_YTDLP_UPDATE")"
+        echo "  8) Varsayılan kalite (Enter)  : $( [ "$DEFAULT_QUALITY" = best ] && echo "en yüksek" || echo "${DEFAULT_QUALITY}p" )"
+        echo "  9) Uyumlu mp4 (yalnız YouTube) : $(onoff "$COMPAT_MODE")"
+        echo "  10) Klasör türlerini düzenle"
+        echo "  11) Paralel parça sayısı (hız) : $PARALLEL"
+        echo "  12) aria2c çoklu bağlantı      : $(onoff "$ARIA2")"
+        echo "  13) Kapak resmi                : $( [ -s "$COVER_FILE" ] && echo "seçili${COVER_SRC:+ ($COVER_SRC)}" || echo "seçilmedi" )"
+        echo "  14) İsim + kapak ekle          : $(onoff "$TAG_MEDIA")"
+        echo "  15) Kaynak bilgisini sil       : $(onoff "$CLEAN_SOURCE")"
+        echo "  0) Geri"
+        read -r -p "Seçim: " s
+        case "$s" in
+            1) read -r -p "Yeni klasör yolu: " v; v="${v/#\~/$HOME}"; [ -n "$v" ] && cfg_set DOWNLOAD_DIR "$v" ;;
+            2) read -r -p "Kaç kez denensin? (1-10): " v
+               if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 10 ]; then cfg_set RETRIES "$v"; else echo "Geçersiz."; fi ;;
+            3) if [ "$WIFI_ONLY" = 1 ]; then cfg_set WIFI_ONLY 0; else cfg_set WIFI_ONLY 1; fi ;;
+            4) if [ "$SHARE_TYPE" = audio ]; then cfg_set SHARE_TYPE video; else cfg_set SHARE_TYPE audio; fi ;;
+            5) choose_type 1; cfg_set MANUAL_TYPE "$CHOSEN_TYPE" ;;
+            6) read -r -p "Sanatçı adı: " v; v=$(printf '%s' "$v" | tr -d '%:'); [ -n "$v" ] && cfg_set ARTIST "$v" ;;
+            7) if [ "$AUTO_YTDLP_UPDATE" = 1 ]; then cfg_set AUTO_YTDLP_UPDATE 0; else cfg_set AUTO_YTDLP_UPDATE 1; fi ;;
+            8) echo "  1) 360p   2) 480p   3) 720p   4) 1080p   5) En yüksek"
+               read -r -p "Seçim: " v
+               case "$v" in 1) cfg_set DEFAULT_QUALITY 360 ;; 2) cfg_set DEFAULT_QUALITY 480 ;; 3) cfg_set DEFAULT_QUALITY 720 ;; 4) cfg_set DEFAULT_QUALITY 1080 ;; 5) cfg_set DEFAULT_QUALITY best ;; esac ;;
+            9) if [ "$COMPAT_MODE" = 1 ]; then cfg_set COMPAT_MODE 0; else cfg_set COMPAT_MODE 1; fi ;;
+            10) menu_collections ;;
+            11) read -r -p "Kaç parça aynı anda? (1-32, önerilen 16): " v
+                if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 32 ]; then cfg_set PARALLEL "$v"; else echo "Geçersiz."; fi ;;
+            12) if [ "$ARIA2" = 1 ]; then cfg_set ARIA2 0
+                elif command -v aria2c >/dev/null 2>&1; then cfg_set ARIA2 1
+                else echo "aria2c kurulu değil. Önce Termux'ta:  pkg install aria2"; fi ;;
+            13) echo "  1) Resim seç / değiştir   2) Kaldır   3) İndirmeden önce sor: $(onoff "$COVER_ASK")"
+                read -r -p "Seçim: " v
+                case "$v" in
+                    1) pick_cover && { cfg_set COVER_ASK 1; cfg_set COVER_RESTORE 1; cover_upload; } ;;
+                    2) rm -f "$COVER_FILE"; cfg_set COVER_SRC ""; cfg_set COVER_RESTORE 0; echo "Kapak resmi kaldırıldı." ;;
+                    3) if [ "$COVER_ASK" = 1 ]; then cfg_set COVER_ASK 0; else cfg_set COVER_ASK 1; fi ;;
+                esac ;;
+            14) if [ "$TAG_MEDIA" = 1 ]; then cfg_set TAG_MEDIA 0; else cfg_set TAG_MEDIA 1; fi ;;
+            15) if [ "$CLEAN_SOURCE" = 1 ]; then cfg_set CLEAN_SOURCE 0; else cfg_set CLEAN_SOURCE 1; fi ;;
+            0|"") return ;;
+        esac
+    done
+}
+
+cookie_import() {  # $1 = anahtar
+    local key="$1" f
+    mkdir -p "$COOKIE_DIR"
+    echo "Tarayıcıdan dışa aktardığın cookies.txt dosyasının yolu"
+    echo "(örnek: ~/storage/downloads/cookies.txt)"
+    read -r -p "Yol: " f
+    f="${f/#\~/$HOME}"
+    if [ ! -f "$f" ]; then echo "❌ Dosya bulunamadı."; return; fi
+    if ! grep -q "$(printf '\t')" "$f"; then echo "❌ Bu bir cookies.txt (Netscape) dosyası gibi görünmüyor."; return; fi
+    cp "$f" "$COOKIE_DIR/$key.txt" && chmod 600 "$COOKIE_DIR/$key.txt" && echo "✅ $key için çerez kaydedildi."
+}
+
+menu_cookies() {
+    local s h f
+    while true; do
+        echo
+        echo "── Site çerezleri ──"
+        if ls "$COOKIE_DIR"/*.txt >/dev/null 2>&1; then
+            for f in "$COOKIE_DIR"/*.txt; do echo "  ✅ $(basename "$f" .txt)"; done
+        else
+            echo "  (henüz çerez yok)"
+        fi
+        echo "  1) YouTube"
+        echo "  2) X (Twitter)"
+        echo "  3) Facebook"
+        echo "  4) Başka site (alan adı yaz)"
+        echo "  5) Çerez sil"
+        echo "  6) Çerez nasıl alınır?"
+        echo "  0) Geri"
+        read -r -p "Seçim: " s
+        case "$s" in
+            1) cookie_import youtube ;;
+            2) cookie_import twitter ;;
+            3) cookie_import facebook ;;
+            4) read -r -p "Site (örn: instagram.com): " h
+               h=$(printf '%s' "$h" | tr 'A-Z' 'a-z' | sed -E 's~^https?://~~; s~^www\.~~; s~[/?#].*~~' | tr -cd 'a-z0-9.-')
+               [ -n "$h" ] && cookie_import "$h" ;;
+            5) read -r -p "Hangisi silinsin? (ör: youtube): " h
+               h=$(printf '%s' "$h" | tr -cd 'A-Za-z0-9.-')
+               [ -n "$h" ] && rm -f "$COOKIE_DIR/$h.txt" && echo "✅ Silindi (varsa)." ;;
+            6)
+                echo
+                echo "1) Tarayıcıda 'Get cookies.txt LOCALLY' eklentisini kur"
+                echo "   (telefonda Kiwi Browser, ya da bilgisayarda Chrome)."
+                echo "2) Siteye giriş yap, eklentiden 'Export' de, dosyayı İndirilenler'e kaydet."
+                echo "3) Buradan dosyanın yolunu yaz."
+                echo "⚠️  Çerez, hesabına giriş anahtarıdır; kimseyle paylaşma."
+                echo "   YouTube için ana hesabını DEĞİL, yedek bir Google hesabı kullan"
+                echo "   (otomatik indirmede hesap kısıtlanabilir)." ;;
+            0|"") return ;;
+        esac
+    done
+}
+
+retry_failed() {
+    if [ ! -s "$FAILED_FILE" ]; then echo "Başarısız indirme yok. 👍"; return; fi
+    local line type url q f var n=0
+    mkdir -p "$KUYRUK/is" "$KUYRUK/isle"
+    ensure_cover
+    while IFS= read -r line <&3; do
+        [ -z "$line" ] && continue
+        type="${line%%|*}"; url="${line#*|}"
+        var=0
+        for f in "$KUYRUK/is"/*.job; do
+            [ -e "$f" ] && [ "$(sed -n 3p "$f")" = "$url" ] && var=1
+        done
+        [ "$var" = 1 ] && continue
+        q=$(fmt_oku "$url") || { q=""; echo "$url" | grep -Eq 'youtube\.com|youtu\.be' && q="$(default_fmt)"; }
+        n=$((n + 1))
+        printf '%s\n%s\n%s\n' "$type" "$q" "$url" > "$KUYRUK/is/$(date +%s%N).job"
+    done 3< "$FAILED_FILE"
+    if kuyruk_kilitle; then kuyruk_calistir
+    else echo "✅ $n video açık olan indirme ekranının sırasına eklendi."; fi
+}
+
+onbellek_py_yaz() {
+    cat > "$HOME/.tt-onbellek.py" <<'TTPY'
+import os, sys, shutil, struct, subprocess, datetime, time
+OUT = os.environ["TT_OUT"]
+TZ = datetime.timezone(datetime.timedelta(hours=4, minutes=30))
+BASES = ["/data/data/com.zhiliaoapp.musically/files/offlinemode",
+         "/data/data/com.ss.android.ugc.trill/files/offlinemode"]
+if os.environ.get("TT_BASE"):
+    BASES = [os.environ["TT_BASE"]]
+OLD = os.environ.get("TT_OLD", "/sdcard/Download/TikTok-Onbellek")
+os.makedirs(OUT, exist_ok=True)
+DONE = os.path.join(OUT, ".islenen.txt")
+TMP = os.path.join(OUT, ".tt-gecici.mp4")
+TTY = sys.stdout.isatty()
+T0 = time.time()
+UYARI = []
+MOD = sys.argv[1] if len(sys.argv) > 1 else ""
+
+try:
+    NAME = open(os.environ["TT_NAMEFILE"], encoding="utf-8").read().strip()
+except Exception:
+    NAME = ""
+ONEK = NAME if NAME else "〖Samiullah Dilsuzょ〗"
+TAG = os.environ.get("TT_TAG", "1") == "1" and bool(NAME)
+CLEAN = os.environ.get("TT_CLEAN", "1") == "1"
+COVER = os.environ.get("TT_COVER", "")
+
+FFMPEG = shutil.which("ffmpeg")
+ENVF = dict(os.environ)
+ENVF["LD_LIBRARY_PATH"] = "/data/data/com.termux/files/usr/lib" + (":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else "")
+
+def ffmpeg_calisir():
+    if not FFMPEG:
+        return False
+    try:
+        r = subprocess.run([FFMPEG, "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENVF, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+FF_OK = ffmpeg_calisir()
+
+def sure(s):
+    s = int(s)
+    return "%d:%02d" % (s // 60, s % 60)
+
+def mb(b):
+    return "%.1f MB" % (b / 1048576.0)
+
+class Bar:
+    F = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    def __init__(self, baslik, total):
+        self.baslik = baslik
+        self.total = total
+        self.n = 0
+        self.k = 0
+        self.last = 0
+        self.ilk = True
+        self.extra = ""
+        self.t0 = time.time()
+    def ciz(self, zorla=False):
+        now = time.time()
+        if not TTY:
+            if zorla or (self.n % 50 == 0 and self.n):
+                print("%s %d/%d (%d%%)" % (self.baslik, self.n, self.total, self.n * 100 // max(self.total, 1)))
+            return
+        if not zorla and now - self.last < 0.1:
+            return
+        self.last = now
+        tot = max(self.total, 1)
+        pct = self.n * 100 // tot
+        w = 16
+        dolu = w * self.n // tot
+        bitti = self.n >= self.total
+        sp = "✔" if bitti else self.F[self.k % len(self.F)]
+        self.k += 1
+        l1 = "\033[36m%s\033[0m %s [\033[32m%s\033[0m\033[90m%s\033[0m] \033[1m%3d%%\033[0m" % (
+            sp, self.baslik, "█" * dolu, "░" * (w - dolu), pct)
+        l2 = "  %d/%d %s ⏱%s" % (self.n, self.total, self.extra, sure(now - self.t0))
+        if not self.ilk:
+            sys.stdout.write("\033[2A")
+        self.ilk = False
+        sys.stdout.write("\r\033[2K" + l1 + "\n\033[2K" + l2 + "\n")
+        sys.stdout.flush()
+    def adim(self, extra=None):
+        self.n += 1
+        if extra is not None:
+            self.extra = extra
+        self.ciz()
+    def bitir(self):
+        self.ciz(True)
+
+def oku(p):
+    return set(open(p, encoding="utf-8").read().split()) if os.path.exists(p) else set()
+
+# ---------------- doğrulama yardımcıları
+Z4 = bytes(4096)
+Z512 = bytes(512)
+
+def yapi(data):
+    """(tamam, mdat_veri_baslangici, mdat_bitisi)"""
+    pos = 0
+    moov = False
+    while pos + 8 <= len(data):
+        sz, = struct.unpack(">I", data[pos:pos + 4])
+        t = bytes(data[pos + 4:pos + 8])
+        baslik = 8
+        if sz == 1:
+            sz, = struct.unpack(">Q", data[pos + 8:pos + 16])
+            baslik = 16
+        if sz == 0:
+            sz = len(data) - pos
+        if sz < 8:
+            break
+        if t == b"moov":
+            moov = True
+        if t == b"mdat":
+            return (moov and pos + sz <= len(data)), pos + baslik, pos + sz
+        pos += sz
+    return False, 0, 0
+
+def delik_var(data, bas, son, esik=12):
+    """mdat içinde büyük boş (sıfır) bölge var mı? Yarım inmiş videoların işareti."""
+    if son - bas < 512 or bytes(data[son - 512:son]) == Z512:
+        return True
+    run = 0
+    i = bas
+    while i + 4096 <= son:
+        if bytes(data[i:i + 4096]) == Z4:
+            run += 1
+            if run >= esik:
+                return True
+        else:
+            run = 0
+        i += 4096
+    return False
+
+def ff_kontrol(p):
+    """True = sağlam, False = bozuk, None = ffmpeg çalışmadı (kontrol yapılamadı)"""
+    if not FF_OK:
+        return None
+    kotu = ("invalid data", "moov atom not found", "error while decoding", "corrupt", "truncated", "end of file")
+    try:
+        for ek in ([], ["-skip_frame", "nokey"]):
+            cmd = [FFMPEG, "-nostdin", "-v", "error", "-xerror"] + ek + ["-i", p]
+            cmd += (["-c", "copy"] if not ek else ["-an"]) + ["-f", "null", "-"]
+            r = subprocess.run(cmd, capture_output=True, env=ENVF, timeout=240)
+            err = r.stderr.decode("utf-8", "ignore").lower()
+            if r.returncode != 0 or any(k in err for k in kotu):
+                return False
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+    except Exception:
+        return None
+
+def etiketle(src, dst):
+    """İsim + kapak resmi yaz (video yeniden çevrilmez). Başarılıysa True."""
+    if not (FF_OK and TAG):
+        return False
+    m = []
+    for k in ("artist", "album_artist", "composer", "author", "copyright"):
+        m += ["-metadata", k + "=" + NAME]
+    if CLEAN:
+        for k in ("comment", "description", "synopsis", "purl"):
+            m += ["-metadata", k + "="]
+    cmd = [FFMPEG, "-nostdin", "-v", "error", "-y", "-i", src]
+    if COVER and os.path.exists(COVER):
+        cmd += ["-i", COVER, "-map", "0:v:0", "-map", "0:a?", "-map", "1:v:0", "-c", "copy", "-disposition:v:1", "attached_pic"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a?", "-c", "copy"]
+    cmd += m + ["-movflags", "+faststart", dst]
+    try:
+        r = subprocess.run(cmd, capture_output=True, env=ENVF, timeout=240)
+        if r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
+            return True
+    except Exception:
+        pass
+    if os.path.exists(dst):
+        os.remove(dst)
+    return False
+
+# ---------------- silme modu (bash tarafı onay aldıktan sonra çağırır)
+if MOD in ("--sil", "--sil-hepsi"):
+    guvenli = [os.path.realpath(b) for b in BASES]
+    dn = oku(DONE)
+    n = bayt = atla = 0
+    for satir in open(sys.argv[2], encoding="utf-8").read().splitlines():
+        p = satir.strip()
+        if not p.endswith(".mdl"):
+            continue
+        rp = os.path.realpath(p)
+        if not any(rp.startswith(b + os.sep) for b in guvenli):
+            atla += 1
+            continue
+        if MOD == "--sil" and os.path.basename(p)[:-4] not in dn:
+            atla += 1
+            continue
+        for q in (p, p + "nodeconf"):
+            if os.path.exists(q):
+                bayt += os.path.getsize(q)
+                os.remove(q)
+        n += 1
+    print("🗑  Silinen: %d video, %s boşaldı (atlanan: %d)" % (n, mb(bayt), atla))
+    sys.exit(0)
+
+# ---------------- kontrol modu: kaydedilmiş videoları tara, bozukları Hatali klasörüne taşı
+if MOD == "--kontrol":
+    KF = os.path.join(OUT, ".kontrol-edildi.txt")
+    kontrol = set(open(KF, encoding="utf-8").read().splitlines()) if os.path.exists(KF) else set()
+    HAT = os.path.join(OUT, "Hatali")
+    dosyalar = sorted(f for f in os.listdir(OUT) if f.lower().endswith(".mp4") and not f.startswith(".") and os.path.isfile(os.path.join(OUT, f)))
+    if not dosyalar:
+        print("Kontrol edilecek video bulunamadı: " + OUT)
+        sys.exit(0)
+    sag = boz = onceki = 0
+    b = Bar("Kontrol ediliyor", len(dosyalar))
+    for f in dosyalar:
+        p = os.path.join(OUT, f)
+        anahtar = "%s|%d" % (f, os.path.getsize(p))
+        if anahtar in kontrol:
+            onceki += 1
+            b.adim("✅%d 💥%d ⏭%d" % (sag, boz, onceki))
+            continue
+        try:
+            data = open(p, "rb").read()
+            tamam, bas, son = yapi(data)
+            iyi = tamam and not delik_var(data, bas, son)
+            del data
+            if iyi and ff_kontrol(p) is False:
+                iyi = False
+        except Exception:
+            iyi = False
+        if iyi:
+            sag += 1
+            open(KF, "a", encoding="utf-8").write(anahtar + "\n")
+        else:
+            boz += 1
+            os.makedirs(HAT, exist_ok=True)
+            hedef = os.path.join(HAT, f)
+            n = 2
+            while os.path.exists(hedef):
+                hedef = os.path.join(HAT, f[:-4] + " (" + str(n) + ").mp4")
+                n += 1
+            try:
+                shutil.move(p, hedef)
+            except Exception as e:
+                UYARI.append("Taşınamadı: %s (%s)" % (f, e))
+        b.adim("✅%d 💥%d ⏭%d" % (sag, boz, onceki))
+    b.bitir()
+    print()
+    for u in UYARI[:10]:
+        print("!", u)
+    if not FF_OK:
+        print("⚠ ffmpeg root altında çalışmadı, sadece hızlı kontrol yapıldı.")
+    print("╔══════════ ÖZET ══════════")
+    print("║ ✅ Sağlam             : %d" % sag)
+    print("║ 💥 Bozuk (taşındı)    : %d" % boz)
+    print("║ ⏭  Önceden kontrol    : %d" % onceki)
+    print("║ ⏱  Süre               : %s" % sure(time.time() - T0))
+    print("╚══════════════════════════")
+    if boz:
+        print("Bozuk videolar silinmedi, şuraya taşındı: " + HAT)
+    sys.exit(0)
+
+# ---------------- 1) eski klasörden taşıma
+if os.path.exists(TMP):
+    os.remove(TMP)
+if os.path.isdir(OLD) and os.path.realpath(OLD) != os.path.realpath(OUT):
+    items = [n for n in os.listdir(OLD) if n != ".islenen.txt"]
+    if items:
+        b = Bar("Taşınıyor", len(items))
+        moved = 0
+        for n in items:
+            d = os.path.join(OUT, n)
+            if not os.path.exists(d):
+                try:
+                    shutil.move(os.path.join(OLD, n), d)
+                    moved += 1
+                except Exception as e:
+                    UYARI.append("Taşınamadı: %s (%s)" % (n, e))
+            b.adim("taşınan %d" % moved)
+        b.bitir()
+    od = os.path.join(OLD, ".islenen.txt")
+    if os.path.exists(od):
+        keys = oku(od) | oku(DONE)
+        open(DONE, "w", encoding="utf-8").write("\n".join(sorted(keys)) + "\n")
+        os.remove(od)
+    try:
+        os.rmdir(OLD)
+    except OSError:
+        pass
+    print()
+
+done = oku(DONE)
+
+def yeni_ad():
+    t = datetime.datetime.now(TZ).strftime("%Y-%m-%d %I-%M-%S %p")
+    p = os.path.join(OUT, ONEK + " " + t + ".mp4")
+    n = 2
+    while os.path.exists(p):
+        p = os.path.join(OUT, ONEK + " " + t + " (" + str(n) + ").mp4")
+        n += 1
+    return p
+
+def tara(p):
+    subprocess.run(["am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + p],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def isle(p, key):
+    c = p + "nodeconf"
+    if not os.path.exists(c):
+        return "bad"
+    conf = open(c, "rb").read()
+    i = conf.find(b"ftyp")
+    if i < 4:
+        return "bad"
+    hdr = conf[i - 4:]
+    data = bytearray(open(p, "rb").read())
+    n = len(hdr)
+    if any(data[:n]):
+        return "bad"
+    data[:n] = hdr
+    tamam, bas, son = yapi(data)
+    if not tamam:
+        return "part"
+    if delik_var(data, bas, son):
+        return "bozuk"
+    open(TMP, "wb").write(data)
+    del data
+    if ff_kontrol(TMP) is False:
+        os.remove(TMP)
+        return "bozuk"
+    out = yeni_ad()
+    if etiketle(TMP, out):
+        os.remove(TMP)
+    else:
+        os.replace(TMP, out)
+    tara(out)
+    open(DONE, "a", encoding="utf-8").write(key + "\n")
+    done.add(key)
+    return "ok"
+
+# ---------------- 2) önbelleği tara
+dosyalar = []
+for base in BASES:
+    if os.path.isdir(base):
+        for root, dirs, files in os.walk(base):
+            for f in sorted(files):
+                if f.endswith(".mdl"):
+                    dosyalar.append((os.path.join(root, f), f[:-4]))
+S = {"ok": 0, "var": 0, "part": 0, "bad": 0, "bozuk": 0}
+SIL1 = []
+SIL2 = []
+B1 = B2 = 0
+
+def boyut(p):
+    t = 0
+    for q in (p, p + "nodeconf"):
+        if os.path.exists(q):
+            t += os.path.getsize(q)
+    return t
+
+if not dosyalar:
+    print("Önbellek klasörü bulunamadı ya da boş (TikTok'ta videoları çevrimdışı izlenebilir yaptın mı?)")
+    for base in BASES:
+        app = os.path.dirname(os.path.dirname(base))
+        print("  %s\n    uygulama klasörü: %s | offlinemode: %s" % (
+            base, "var" if os.path.isdir(app) else "YOK", "var" if os.path.isdir(base) else "YOK"))
+else:
+    b = Bar("Kaydediliyor", len(dosyalar))
+    for p, key in dosyalar:
+        if key in done:
+            r = "var"
+        else:
+            try:
+                r = isle(p, key)
+            except Exception as e:
+                r = "bad"
+                UYARI.append("Hata: %s (%s)" % (key, e))
+        S[r] += 1
+        if r in ("ok", "var"):
+            SIL1.append(p)
+            B1 += boyut(p)
+        else:
+            SIL2.append(p)
+            B2 += boyut(p)
+        b.adim("✅%d ⏭%d ⚠%d ❌%d" % (S["ok"], S["var"], S["part"], S["bad"] + S["bozuk"]))
+    b.bitir()
+if os.path.exists(TMP):
+    os.remove(TMP)
+
+for env, lst in (("TT_SIL", SIL1), ("TT_SIL2", SIL2)):
+    if os.environ.get(env):
+        open(os.environ[env], "w", encoding="utf-8").write("\n".join(lst) + ("\n" if lst else ""))
+
+print()
+for u in UYARI[:10]:
+    print("!", u)
+if dosyalar and not FF_OK:
+    print("⚠ ffmpeg root altında çalışmadı: ffmpeg testi ve isim/kapak ekleme atlandı.")
+print("╔══════════ ÖZET ══════════")
+print("║ ✅ Yeni kaydedilen : %d" % S["ok"])
+print("║ ⏭  Zaten vardı     : %d" % S["var"])
+print("║ ⚠  Eksik inmiş     : %d" % S["part"])
+print("║ ❌ Hatalı          : %d" % (S["bad"] + S["bozuk"]))
+if S["bozuk"]:
+    print("║    ↳ oynatılamaz   : %d" % S["bozuk"])
+print("║ ⏱  Süre            : %s" % sure(time.time() - T0))
+if SIL1:
+    print("║ 🗑  Önbellekte kayıtlı: %d video (%s)" % (len(SIL1), mb(B1)))
+print("╚══════════════════════════")
+TTPY
+}
+
+onbellek_calistir() {  # onbellek_calistir MOD [DOSYA]  (root olarak çalıştırır)
+    local out cv=""
+    out=$(readlink -f "$DOWNLOAD_DIR" 2>/dev/null || echo "$DOWNLOAD_DIR")/TikTok/Onbellek
+    cover_refresh
+    [ "$TAG_MEDIA" = 1 ] && [ -s "$COVER_FILE" ] && cv="$COVER_FILE"
+    printf '%s' "$ARTIST" > "$HOME/.tt-ad.txt"
+    # Android 11+ veri izolasyonu: -mm ile genel mount alanında çalıştır (yoksa diğer uygulamaların klasörü görünmez)
+    local mm=""
+    su -mm -c true >/dev/null 2>&1 && mm="-mm"
+    su $mm -c "env PATH=$PATH HOME=$HOME TT_OUT='$out' TT_SIL='$HOME/.tt-sil1.txt' TT_SIL2='$HOME/.tt-sil2.txt' TT_NAMEFILE='$HOME/.tt-ad.txt' TT_COVER='$cv' TT_TAG='$TAG_MEDIA' TT_CLEAN='$CLEAN_SOURCE' python3 '$HOME/.tt-onbellek.py' $1 $2"
+}
+
+menu_onbellek() {
+    clear; banner
+    echo "  TikTok önbelleğinden kaydet"
+    echo
+    if ! command -v su >/dev/null 2>&1; then echo "Root (su) bulunamadı."; pause; return; fi
+    local l1="$HOME/.tt-sil1.txt" l2="$HOME/.tt-sil2.txt" c n1 n2 out
+    out=$(readlink -f "$DOWNLOAD_DIR" 2>/dev/null || echo "$DOWNLOAD_DIR")/TikTok/Onbellek
+    ensure_cover
+    rm -f "$l1" "$l2"
+    onbellek_py_yaz
+    wake_ile_calistir onbellek_calistir ""
+    n1=$(wc -l < "$l1" 2>/dev/null); n1=${n1:-0}
+    n2=$(wc -l < "$l2" 2>/dev/null); n2=${n2:-0}
+    if [ "$n1" -gt 0 ]; then
+        echo
+        echo "🗑  TikTok önbelleğinde, cihaza kaydedilmiş $n1 videonun kopyası duruyor."
+        echo "   Sadece TikTok'un önbellek dosyaları silinir."
+        echo "   Kaydettiğin videolara dokunulmaz."
+        echo "   (Önce TikTok'u zorla durdurman iyi olur.)"
+        read -r -p "   Önbellekten silinsin mi? (e/H): " c
+        case "$c" in
+            e|E|evet|Evet) wake_ile_calistir onbellek_calistir "--sil" "$l1" ;;
+            *) echo "   Silinmedi, önbellek olduğu gibi duruyor." ;;
+        esac
+    fi
+    if [ "$n2" -gt 0 ]; then
+        echo
+        echo "⚠  $n2 dosya eksik inmiş, bozuk ya da okunamadı, kaydedilmedi."
+        echo "   Bunları silersen kurtarma şansı kalmaz."
+        read -r -p "   Bunlar da silinsin mi? (e/H): " c
+        case "$c" in
+            e|E|evet|Evet) wake_ile_calistir onbellek_calistir "--sil-hepsi" "$l2" ;;
+            *) echo "   Silinmedi." ;;
+        esac
+    fi
+    rm -f "$l1" "$l2" "$HOME/.tt-ad.txt"
+    echo
+    echo "🖼  Galeri taranıyor..."
+    media_scan
+    echo
+    echo "Klasör: $out"
+    pause
+}
+
+menu_orphan_tara() {
+    clear; banner
+    echo "  Eksik/kopya video dosyalarını tara"
+    echo "  Kütüphanedeki TÜM klasörleri tarar. Düzgün (ses+görüntü) hâli olan format-numaralı"
+    echo "  yarım kopyaları siler. Yanında düzgün hâli olmayan (sesi hiç birleşmemiş) tek başına"
+    echo "  dosyaları SİLMEZ, sadece listeler; bunları yeniden indirmen gerekir."
+    echo
+    command -v ffprobe >/dev/null 2>&1 || { echo "❌ ffmpeg kurulu değil."; pause; return; }
+    local f base ext temiz silinen=0 yalniz=()
+    while IFS= read -r -d '' f; do
+        [[ "$f" =~ ^(.*)\.f[0-9]+\.([A-Za-z0-9]+)$ ]] || continue
+        base="${BASH_REMATCH[1]}"; ext="${BASH_REMATCH[2]}"
+        temiz="$base.$ext"
+        if [ -f "$temiz" ] && has_audio_video "$temiz"; then
+            rm -f "$f"
+            silinen=$((silinen + 1))
+            echo "🧹 Silindi: $(basename "$f")"
+        else
+            yalniz+=("$f")
+        fi
+    done < <(find "$DOWNLOAD_DIR" "$MUSIC_DIR" -type f \( -iname '*.f[0-9]*.mp4' -o -iname '*.f[0-9]*.mkv' -o -iname '*.f[0-9]*.webm' -o -iname '*.f[0-9]*.m4v' -o -iname '*.f[0-9]*.m4a' \) -print0 2>/dev/null)
+    echo
+    echo "✅ Silinen kopya: $silinen"
+    if [ "${#yalniz[@]}" -gt 0 ]; then
+        echo "⚠️  Sesi eksik kalmış, yeniden indirilmesi gereken ${#yalniz[@]} dosya:"
+        printf '   - %s\n' "${yalniz[@]#$DOWNLOAD_DIR/}"
+        echo "   Bunları aynı linkle tekrar indirirsen düzgün hâli kendiliğinden bu kopyaların üzerine eklenir"
+        echo "   ve bu yarım dosyalar bir sonraki taramada otomatik silinir."
+    fi
+    media_scan
+    pause
+}
+
+menu_onbellek_kontrol() {
+    clear; banner
+    echo "  Kaydedilen TikTok videolarını kontrol et"
+    echo "  Oynatılamayan videolar silinmez, 'Hatali' klasörüne taşınır."
+    echo
+    if ! command -v su >/dev/null 2>&1; then echo "Root (su) bulunamadı."; pause; return; fi
+    onbellek_py_yaz
+    wake_ile_calistir onbellek_calistir "--kontrol"
+    rm -f "$HOME/.tt-ad.txt"
+    echo
+    echo "🖼  Galeri taranıyor..."
+    media_scan
+    pause
+}
+
+menu_main() {
+    while true; do
+        clear
+        banner
+        local nf=0
+        [ -s "$FAILED_FILE" ] && nf=$(grep -c . "$FAILED_FILE")
+        echo "  1) Link yapıştır ve indir"
+        echo "  2) TikTok kayıtlı klasörlerim"
+        echo "  3) Başarısız indirmeleri tekrar dene ($nf)"
+        echo "  4) TikTok hesabı (giriş)"
+        echo "  5) Site çerezleri (YouTube, X, Facebook...)"
+        echo "  6) Ayarlar"
+        echo "  7) Güncelle (script + yt-dlp)"
+        echo "  8) TikTok önbelleğinden kaydet"
+        echo "  9) Kaydedilen TikTok videolarını kontrol et"
+        echo "  10) Telegram'dan indir"
+        echo "  11) Eksik/kopya video dosyalarını tara"
+        echo "  11) Beğendiklerimi indir (TikTok)"
+        echo "  12) Yedekle / geri yükle"
+        echo "  13) Sağlık kontrolü"
+        echo "  0) Çıkış"
+        read -r -p "Seçim: " s
+        case "$s" in
+            1) menu_link ;;
+            2) menu_collections ;;
+            3) retry_failed; echo; pause ;;
+            4) menu_tiktok_login ;;
+            5) menu_cookies ;;
+            6) menu_settings ;;
+            7) check_update force; update_ytdlp; echo "✅ Tamam."; pause ;;
+            8) menu_onbellek ;;
+            9) menu_onbellek_kontrol ;;
+            10) wake_ile_calistir telegram_mode ""; echo; pause ;;
+            11) menu_orphan_tara ;;
+            11) menu_liked ;;
+            12) menu_backup ;;
+            13) menu_health ;;
+            0|q|"") return ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------- Telegram
+is_tg_url() { echo "$1" | grep -Eqi '(^|//|\.)(t|telegram)\.me/'; }
+
+tg_links() {  # `telegram` komutu `indir` ile ayni scripti calistirir
+    local t="$HOME/bin/termux-url-opener"
+    [ -f "$t" ] || return 0
+    mkdir -p "$HOME/bin" 2>/dev/null
+    [ -e "$HOME/bin/telegram" ] || ln -sf "$t" "$HOME/bin/telegram" 2>/dev/null
+    if [ -n "$PREFIX" ] && [ -d "$PREFIX/bin" ]; then
+        [ -e "$PREFIX/bin/telegram" ] || ln -sf "$t" "$PREFIX/bin/telegram" 2>/dev/null
+    fi
+    return 0
+}
+
+tg_py_yaz() {
+    mkdir -p "$HOME/.telegram-indir" && chmod 700 "$HOME/.telegram-indir"
+    cat > "$HOME/.telegram-indir/telegram_downloader.py" <<'TTTG'
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+# ====================== OTOMATİK GÜNCELLEME ======================
+def paket_guncelle():
+    damga = Path(".telethon_guncelleme")
+    try:
+        if damga.exists() and time.time() - damga.stat().st_mtime < 86400:
+            return
+    except Exception:
+        pass
+    print("\033[96m🔄 Paketler kontrol ediliyor...\033[0m")
+    ret = os.system(f"{sys.executable} -m pip install --upgrade --no-cache-dir telethon 2>/dev/null")
+    if ret == 0:
+        print("\033[92m✔ Güncel.\033[0m")
+    else:
+        print("\033[93m⚠ Güncelleme başarısız, devam ediliyor...\033[0m")
+    try:
+        damga.touch()
+    except Exception:
+        pass
+
+paket_guncelle()
+
+def kilit_kirici():
+    # Sadece yarım kalmış kilit (journal) dosyalarını temizler. Oturum dosyası SİLİNMEZ,
+    # böylece bir kere giriş yapınca bir daha kod istenmez.
+    try:
+        for f in Path(".").glob("telegram_session*-journal"):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+kilit_kirici()
+
+try:
+    from telethon import TelegramClient, errors
+    from telethon.tl.types import InputDocumentFileLocation, DocumentAttributeFilename, PeerChannel
+except ImportError:
+    print("Telethon kuruluyor...")
+    os.system(f"{sys.executable} -m pip install telethon")
+    from telethon import TelegramClient, errors
+    from telethon.tl.types import InputDocumentFileLocation, DocumentAttributeFilename, PeerChannel
+
+# ====================== AYARLAR ======================
+ENV_FILE       = ".env_telegram"
+SESSION_FILE   = "telegram_session"
+STORAGE_PATH   = os.environ.get("TG_OUT", "/sdcard/Download")
+HAFIZA_FILE    = ".indirilenler.json"
+LAST_LINK_FILE = ".last_channel.txt"
+
+# Standart (ücretsiz) hesaplar için chunk boyutu
+CHUNK_SIZE_STANDARD = 512 * 1024   # 512 KB
+# Telegram Premium (VIP) hesaplar için chunk boyutu — daha az round-trip, daha yüksek hız
+CHUNK_SIZE_PREMIUM  = 1024 * 1024  # 1 MB
+
+# Bu, çalışma anında premium seçimine göre ayarlanır (varsayılan: standart)
+CHUNK_SIZE = CHUNK_SIZE_STANDARD
+
+G = "\033[92m"; Y = "\033[93m"; C = "\033[96m"; W = "\033[97m"
+D = "\033[2m"; RS = "\033[0m"; R = "\033[91m"; B = "\033[94m"
+
+def logo_yazdir():
+    os.system("clear" if os.name != "nt" else "cls")
+    print(f"""{B}
+    ╔══════════════════════════════════════╗
+    ║  {W}░░ SAMİULLAH DİLSUZ ░░{B}            ║
+    ║  {G}⚡ TURBO STABLE MOD v8.0 ⚡{B}         ║
+    ╚══════════════════════════════════════╝{RS}
+    {C}   Gerçek Paralel İndirme • Parça Bazlı Resume • VIP Hız Modu{RS}
+    """)
+
+# ====================== LINK PARSE ======================
+def link_parse(girdi: str):
+    """
+    Döndürür: (ozel_mi, kimlik, mesaj_id)
+    - ozel_mi=True  -> kimlik bir kanal numarasıdır (t.me/c/NUMARA/ID)
+    - ozel_mi=False -> kimlik bir username veya davet linkidir
+    - mesaj_id=None -> tüm kanal modu (eski davranış)
+    - mesaj_id='...' -> tekli mesaj indirme modu
+    """
+    girdi = girdi.strip()
+
+    # t.me/c/1234567890/123  (private kanal, sayısal id)
+    m = re.match(r'(?:https?://)?(?:www\.)?t(?:elegram)?\.me/c/(\d+)(?:/(\d+))?/?(?:\?.*)?$', girdi)
+    if m:
+        return True, m.group(1), m.group(2)
+
+    # t.me/kanaladi/123  (public kanal + opsiyonel mesaj id)
+    m = re.match(r'(?:https?://)?(?:www\.)?t(?:elegram)?\.me/([A-Za-z0-9_]+)(?:/(\d+))?/?(?:\?.*)?$', girdi)
+    if m:
+        return False, m.group(1), m.group(2)
+
+    # kanaladi/123 (linksiz kısayol)
+    m = re.match(r'^([A-Za-z0-9_]+)/(\d+)$', girdi)
+    if m:
+        return False, m.group(1), m.group(2)
+
+    # sade username, davet linki (+hash), veya @kullaniciadi -> eski davranış
+    return False, girdi, None
+
+# ====================== PROGRESS BAR ======================
+def progress_yazdir(indirilen, boyut, baslangic):
+    gecen = time.time() - baslangic or 0.001
+    hiz = indirilen / gecen
+    yuzde = (indirilen / boyut) * 100 if boyut else 0
+    dolu = int(yuzde / 5)
+    bar = f"{G}{'🔥' * dolu}{D}{'░' * (20 - dolu)}{RS}"
+    sys.stdout.write(
+        f"\r  {bar} %{yuzde:.1f} | {C}{hiz/1024/1024:.2f} MB/s{RS} | "
+        f"{W}{indirilen/1024/1024:.1f}/{boyut/1024/1024:.1f} MB{RS}  "
+    )
+    sys.stdout.flush()
+
+# ====================== DOSYA ADI/UZANTI YARDIMCI ======================
+MIME_UZANTI = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+    "image/gif": ".gif", "video/mp4": ".mp4", "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/ogg": ".ogg",
+    "application/pdf": ".pdf", "application/zip": ".zip",
+    "application/x-rar-compressed": ".rar", "application/vnd.rar": ".rar",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "text/plain": ".txt",
+}
+
+def dosya_adi_uret(msg):
+    doc = msg.media.document
+    mime = getattr(doc, 'mime_type', '') or ''
+
+    orijinal_ad = None
+    for attr in getattr(doc, 'attributes', []):
+        if isinstance(attr, DocumentAttributeFilename):
+            orijinal_ad = attr.file_name
+            break
+
+    if orijinal_ad:
+        temiz = re.sub(r'[\\/:*?"<>|]', '', orijinal_ad).strip()
+        return temiz or f"dosya_{msg.id}"
+
+    ham_ad = re.sub(r'[\\/:*?"<>|]', '', (msg.message or f"dosya_{msg.id}").split('\n')[0])[:40].strip()
+    uzanti = MIME_UZANTI.get(mime, "")
+    if not uzanti and mime:
+        alt = mime.split("/")[-1]
+        uzanti = f".{alt}" if alt else ""
+    return (ham_ad or f"dosya_{msg.id}") + uzanti
+
+# ====================== PARÇA BAZLI DURUM KAYDI (GERÇEK RESUME) ======================
+def durum_dosya_yolu(hedef_dosya: Path) -> Path:
+    return hedef_dosya.with_name("." + hedef_dosya.name + ".durum.json")
+
+def durum_yukle(hedef_dosya: Path, boyut: int, chunk_size: int):
+    """Uyumlu bir durum dosyası varsa tamamlanan parça indexlerini döndürür, yoksa boş küme."""
+    dp = durum_dosya_yolu(hedef_dosya)
+    if not dp.exists():
+        return set()
+    try:
+        veri = json.loads(dp.read_text())
+        if veri.get("boyut") == boyut and veri.get("chunk_size") == chunk_size:
+            return set(veri.get("tamamlanan", []))
+    except Exception:
+        pass
+    return set()
+
+def durum_kaydet(hedef_dosya: Path, boyut: int, chunk_size: int, tamamlanan: set):
+    dp = durum_dosya_yolu(hedef_dosya)
+    try:
+        dp.write_text(json.dumps({"boyut": boyut, "chunk_size": chunk_size, "tamamlanan": sorted(tamamlanan)}))
+    except Exception:
+        pass
+
+def durum_sil(hedef_dosya: Path):
+    dp = durum_dosya_yolu(hedef_dosya)
+    try:
+        dp.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+# ====================== GERÇEK PARALEL + RESUME DESTEKLİ İNDİRME ======================
+async def kol_worker(client, entity, msg_id, doc_ref, doc_lock, chunk_size, boyut,
+                      kuyruk, dosya, dosya_lock, tamamlanan, tamamlanan_lock,
+                      hedef_dosya, ilerleme, ilerleme_lock, baslangic_zaman, toplam_parca):
+    while True:
+        try:
+            idx = kuyruk.get_nowait()
+        except asyncio.QueueEmpty:
+            return
+
+        offset   = idx * chunk_size
+        beklenen = min(chunk_size, boyut - offset)
+        deneme   = 0
+
+        while True:
+            doc = doc_ref[0]
+            loc = InputDocumentFileLocation(
+                id=doc.id, access_hash=doc.access_hash,
+                file_reference=doc.file_reference, thumb_size=""
+            )
+            try:
+                veri = bytearray()
+                async for parca in client.iter_download(loc, offset=offset, request_size=chunk_size, dc_id=doc.dc_id):
+                    veri += parca
+                    if len(veri) >= beklenen:
+                        break
+                veri = bytes(veri[:beklenen])
+
+                async with dosya_lock:
+                    dosya.seek(offset)
+                    dosya.write(veri)
+                    dosya.flush()
+
+                async with tamamlanan_lock:
+                    tamamlanan.add(idx)
+                    if len(tamamlanan) % 8 == 0 or len(tamamlanan) == toplam_parca:
+                        durum_kaydet(hedef_dosya, boyut, chunk_size, tamamlanan)
+
+                async with ilerleme_lock:
+                    ilerleme[0] += len(veri)
+                    progress_yazdir(ilerleme[0], boyut, baslangic_zaman)
+
+                break
+
+            except (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError):
+                async with doc_lock:
+                    if doc_ref[0].id == doc.id and doc_ref[0].file_reference == doc.file_reference:
+                        taze = await client.get_messages(entity, ids=msg_id)
+                        if taze:
+                            doc_ref[0] = taze.media.document
+                await asyncio.sleep(0.5)
+                continue
+
+            except errors.FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 5)
+                continue
+
+            except Exception:
+                deneme += 1
+                if deneme >= 6:
+                    raise
+                await asyncio.sleep(3 * deneme)
+                continue
+
+        kuyruk.task_done()
+
+async def resume_indir(client, entity, msg_id, hedef_dosya: Path, kol_sayisi: int):
+    msg = await client.get_messages(entity, ids=msg_id)
+    if not msg:
+        raise Exception("Mesaj bulunamadı")
+
+    doc   = msg.media.document
+    boyut = doc.size
+    chunk_size   = CHUNK_SIZE
+    toplam_parca = (boyut + chunk_size - 1) // chunk_size
+    kol_sayisi   = max(1, min(kol_sayisi, toplam_parca))
+
+    tamamlanan = durum_yukle(hedef_dosya, boyut, chunk_size)
+
+    # Dosyayı doğru boyuta hazırla (uyumsuz/eksik ise sıfırla)
+    if not hedef_dosya.exists() or hedef_dosya.stat().st_size != boyut:
+        with open(hedef_dosya, "wb") as f:
+            f.truncate(boyut)
+        tamamlanan = set()
+
+    if len(tamamlanan) >= toplam_parca:
+        print(f"\n{G}✔ Zaten tam indirilmiş.{RS}")
+        durum_sil(hedef_dosya)
+        return
+
+    zaten_bitmis_bayt = len(tamamlanan) * chunk_size
+    if zaten_bitmis_bayt > 0:
+        print(f"\n{Y}⏩ Resume: {len(tamamlanan)}/{toplam_parca} parça zaten tamam (~{zaten_bitmis_bayt/1024/1024:.1f} MB){RS}")
+
+    kol_etiket = f"{kol_sayisi} kol paralel" if kol_sayisi > 1 else "tekli"
+    print(f"\n{Y}📥 {boyut/1024/1024:.1f} MB — indiriliyor... ({chunk_size//1024} KB parça, {kol_etiket}){RS}")
+
+    kuyruk = asyncio.Queue()
+    for idx in range(toplam_parca):
+        if idx not in tamamlanan:
+            kuyruk.put_nowait(idx)
+
+    doc_ref         = [doc]
+    doc_lock        = asyncio.Lock()
+    dosya_lock      = asyncio.Lock()
+    tamamlanan_lock = asyncio.Lock()
+    ilerleme_lock   = asyncio.Lock()
+    ilerleme        = [len(tamamlanan) * chunk_size]
+    baslangic       = time.time() - 0.001
+
+    with open(hedef_dosya, "r+b") as dosya:
+        gorevler = [
+            asyncio.create_task(kol_worker(
+                client, entity, msg_id, doc_ref, doc_lock, chunk_size, boyut,
+                kuyruk, dosya, dosya_lock, tamamlanan, tamamlanan_lock,
+                hedef_dosya, ilerleme, ilerleme_lock, baslangic, toplam_parca
+            ))
+            for _ in range(kol_sayisi)
+        ]
+        sonuclar = await asyncio.gather(*gorevler, return_exceptions=True)
+
+    for s in sonuclar:
+        if isinstance(s, Exception):
+            durum_kaydet(hedef_dosya, boyut, chunk_size, tamamlanan)
+            raise s
+
+    durum_kaydet(hedef_dosya, boyut, chunk_size, tamamlanan)
+    if len(tamamlanan) >= toplam_parca:
+        durum_sil(hedef_dosya)
+
+    print()
+
+# ====================== WORKER ======================
+async def video_worker(worker_id, kuyruk, client, entity, hedef_klasor,
+                       hafiza, hafiza_lock, sonuclar, kol_sayisi, sema):
+    while True:
+        try:
+            idx, toplam, msg_id, dosya_adi, boyut = kuyruk.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+        hedef_dosya = hedef_klasor / dosya_adi
+        h_key = str(msg_id)
+
+        async with hafiza_lock:
+            if h_key in hafiza and hedef_dosya.exists() and hedef_dosya.stat().st_size >= boyut:
+                print(f"{D}⏭  [{idx}/{toplam}] Zaten tamam: {dosya_adi}{RS}")
+                kuyruk.task_done()
+                continue
+
+        print(f"\n{W}[W{worker_id}] [{idx}/{toplam}] 🚀 {dosya_adi}{RS}")
+        t0 = time.time()
+        basarili = False
+
+        for deneme in range(4):
+            async with sema:
+                try:
+                    await resume_indir(client, entity, msg_id, hedef_dosya, kol_sayisi)
+
+                    sure    = time.time() - t0
+                    ort_hiz = (boyut / sure / 1024 / 1024) if sure > 0 else 0
+
+                    async with hafiza_lock:
+                        hafiza.add(h_key)
+                        Path(HAFIZA_FILE).write_text(json.dumps(list(hafiza), ensure_ascii=False))
+
+                    print(f"{G}✅ [{idx}/{toplam}] Tamamlandı — {sure:.1f}s | {ort_hiz:.2f} MB/s{RS}")
+                    sonuclar.append(("ok", dosya_adi))
+                    basarili = True
+                    break
+
+                except errors.FloodWaitError as e:
+                    print(f"\n{Y}⏳ FloodWait: {e.seconds}s (Deneme {deneme+1}/4){RS}")
+                    await asyncio.sleep(e.seconds + 5)
+
+                except Exception as e:
+                    print(f"\n{R}❌ [{idx}] Deneme {deneme+1}/4 — {type(e).__name__}: {e}{RS}")
+                    bekleme = 5 * (deneme + 1)
+                    print(f"{Y}  {bekleme}s bekleniyor...{RS}")
+                    await asyncio.sleep(bekleme)
+
+        if not basarili:
+            print(f"{R}  ❌ {dosya_adi} başarısız. Dosya korundu (sonraki çalıştırmada resume edilir).{RS}")
+            sonuclar.append(("hata", dosya_adi))
+
+        kuyruk.task_done()
+
+# ====================== OTURUM ======================
+async def oturum_ac(api_id, api_hash, phone):
+    client = TelegramClient(SESSION_FILE, api_id, api_hash)
+    await client.connect()
+
+    if await client.is_user_authorized():
+        print(f"{G}✔ Kayıtlı oturum bulundu.{RS}")
+        return client
+
+    print(f"{Y}İlk giriş yapılıyor...{RS}")
+    await client.send_code_request(phone)
+    kod = input(f"{C}Telegram kodu: {RS}").strip()
+    try:
+        await client.sign_in(phone, kod)
+    except errors.SessionPasswordNeededError:
+        sifre = input(f"{C}2FA Şifre: {RS}").strip()
+        await client.sign_in(password=sifre)
+
+    print(f"{G}✔ Giriş başarılı!{RS}")
+    return client
+
+# ====================== VIP (PREMIUM) HIZ MODU ======================
+async def vip_modu_belirle(client):
+    """
+    Kullanıcının hesabı gerçekten Telegram Premium mu diye API üzerinden kontrol eder
+    ve buna göre CHUNK_SIZE'ı ayarlar. Kontrol başarısız olursa kullanıcıya sorar.
+    """
+    global CHUNK_SIZE
+
+    premium_mi = None
+    try:
+        me = await client.get_me()
+        premium_mi = bool(getattr(me, 'premium', False))
+    except Exception:
+        premium_mi = None
+
+    if premium_mi is None:
+        secim = (input(f"{C}› Telegram Premium (VIP) hesabınız var mı? (e/h) [h]: {RS}").strip().lower() or "h")
+        premium_mi = secim.startswith("e")
+    else:
+        etiket = f"{G}Evet{RS}" if premium_mi else f"{Y}Hayır{RS}"
+        print(f"{C}› Telegram Premium durumu (otomatik tespit edildi): {etiket}")
+        secim = (input(f"{C}  VIP hız modunu kullanmak istiyor musunuz? (e/h) [{'e' if premium_mi else 'h'}]: {RS}").strip().lower())
+        if secim:
+            premium_mi = secim.startswith("e")
+
+    if premium_mi:
+        CHUNK_SIZE = CHUNK_SIZE_PREMIUM
+        print(f"{G}⚡ VIP Hız Modu AKTİF — {CHUNK_SIZE//1024} KB parça boyutu, çoklu paralel bağlantı kullanılacak.{RS}")
+    else:
+        CHUNK_SIZE = CHUNK_SIZE_STANDARD
+        print(f"{C}Standart mod — {CHUNK_SIZE//1024} KB parça boyutu kullanılacak.{RS}")
+
+    return premium_mi
+
+def kol_sayisi_sor(premium_mi: bool) -> int:
+    """Kol sayısı GERÇEKTEN paralel bağlantı sayısıdır (dosyanın farklı parçaları eş zamanlı indirilir).
+    Artık hiç sormuyor, hesap tipine göre en verimli değeri otomatik seçiyor."""
+    if premium_mi:
+        otomatik = 8
+        print(f"{G}⚡ VIP tespit edildi — kol sayısı otomatik olarak {otomatik} (en verimli) seçildi.{RS}")
+    else:
+        otomatik = 4
+        print(f"{C}Standart hesap — kol sayısı otomatik olarak {otomatik} (flood riskine karşı güvenli, verimli) seçildi.{RS}")
+    return otomatik
+
+# ====================== ANA ======================
+async def ana_islem():
+    logo_yazdir()
+
+    if not Path(ENV_FILE).exists():
+        api_id   = input(f"{C}API ID   : {RS}").strip()
+        api_hash = input(f"{C}API HASH : {RS}").strip()
+        phone    = input(f"{C}Telefon (+90...): {RS}").strip()
+        Path(ENV_FILE).write_text(f"API_ID={api_id}\nAPI_HASH={api_hash}\nPHONE={phone}\n")
+
+    conf = dict(line.split('=', 1) for line in Path(ENV_FILE).read_text().splitlines() if '=' in line)
+
+    son_kanal   = Path(LAST_LINK_FILE).read_text().strip() if Path(LAST_LINK_FILE).exists() else ""
+    kanal_input = os.environ.get("TG_LINK", "").strip() or (input(f"{C}› Hedef Kanal/Link (kanal linki veya tekli mesaj linki, örn. t.me/kanal/123) [{son_kanal}]: {RS}").strip() or son_kanal)
+    Path(LAST_LINK_FILE).write_text(kanal_input)
+
+    ozel_mi, kimlik, mesaj_id = link_parse(kanal_input)
+
+    client = await oturum_ac(int(conf['API_ID']), conf['API_HASH'], conf['PHONE'])
+    for _f in list(Path('.').glob('telegram_session*')) + [Path(ENV_FILE)]:
+        try:
+            os.chmod(_f, 0o600)
+        except Exception:
+            pass
+
+    # VIP (Premium) hız modunu belirle — CHUNK_SIZE burada set edilir
+    premium_mi = await vip_modu_belirle(client)
+
+    if ozel_mi:
+        entity = await client.get_entity(PeerChannel(int(f"-100{kimlik}")))
+    else:
+        entity = await client.get_entity(kimlik)
+
+    kanal_adi    = re.sub(r'[\\/:*?"<>|]', '', getattr(entity, 'title', 'Kanal')).strip().replace(" ", "_")
+    hedef_klasor = Path(STORAGE_PATH) / kanal_adi
+    hedef_klasor.mkdir(parents=True, exist_ok=True)
+
+    if mesaj_id:
+        # ---- TEKLİ MESAJ İNDİRME MODU ----
+        print(f"{C}📋 Link üzerinden tekli mesaj alınıyor (ID: {mesaj_id})...{RS}")
+        m = await client.get_messages(entity, ids=int(mesaj_id))
+        if not m or not (m.media and getattr(m.media, 'document', None)):
+            print(f"{R}Bu linkte indirilebilir bir dosya bulunamadı.{RS}")
+            await client.disconnect()
+            return
+
+        dosya_adi = dosya_adi_uret(m)
+        video_listesi = [(m.id, dosya_adi, m.media.document.size)]
+        kol_sayisi  = kol_sayisi_sor(premium_mi)
+        worker_sayi = 1
+    else:
+        # ---- TÜM KANAL MODU (eski davranış) ----
+        print(f"\n{Y}› Ne indirilsin?{RS}")
+        print(f"  {W}1{RS} = Sadece video")
+        print(f"  {W}2{RS} = Tüm dosyalar (video, foto, pdf, zip, mp3, vs. — ne varsa){RS}")
+        mod_secim = (input(f"{C}› Seçim [1]: {RS}").strip() or "1")
+        tum_dosyalar = (mod_secim == "2")
+
+        kol_sayisi  = kol_sayisi_sor(premium_mi)
+        worker_sayi = int(input(f"{Y}› Eşzamanlı indirme (1 önerilir): {RS}") or "1")
+        adet        = int(input(f"{C}› Kaç dosya? (0 = hepsi): {RS}") or "0")
+        sira        = input(f"{C}› Sıra (1=Yeni→Eski | 2=Eski→Yeni): {RS}") or "1"
+
+        print(f"{C}📋 {'Dosyalar' if tum_dosyalar else 'Videolar'} alınıyor...{RS}")
+        video_listesi = []
+        async for m in client.iter_messages(
+            entity,
+            limit=adet if adet > 0 else None,
+            reverse=(sira == "2")
+        ):
+            if not (m.media and getattr(m.media, 'document', None)):
+                continue
+
+            mime = getattr(m.media.document, 'mime_type', '') or ''
+
+            if not tum_dosyalar and 'video' not in mime.lower():
+                continue
+
+            dosya_adi = dosya_adi_uret(m)
+            video_listesi.append((m.id, dosya_adi, m.media.document.size))
+
+        print(f"{G}✔ {len(video_listesi)} dosya bulundu.{RS}\n")
+
+    if not video_listesi:
+        print(f"{R}Dosya yok.{RS}")
+        await client.disconnect()
+        return
+
+    hafiza      = set(json.loads(Path(HAFIZA_FILE).read_text())) if Path(HAFIZA_FILE).exists() else set()
+    hafiza_lock = asyncio.Lock()
+    sonuclar    = []
+    sema        = asyncio.Semaphore(worker_sayi)
+
+    kuyruk = asyncio.Queue()
+    for idx, (msg_id2, dosya_adi, boyut) in enumerate(video_listesi, 1):
+        await kuyruk.put((idx, len(video_listesi), msg_id2, dosya_adi, boyut))
+
+    workers = [
+        asyncio.create_task(
+            video_worker(
+                i + 1, kuyruk, client, entity,
+                hedef_klasor, hafiza, hafiza_lock,
+                sonuclar, kol_sayisi, sema
+            )
+        )
+        for i in range(min(worker_sayi, len(video_listesi)))
+    ]
+
+    await asyncio.gather(*workers)
+    await client.disconnect()
+
+    ok   = sum(1 for s, _ in sonuclar if s == "ok")
+    hata = sum(1 for s, _ in sonuclar if s == "hata")
+    print(f"\n{G}{'═'*50}")
+    print(f"  ✅ Başarılı : {ok}")
+    print(f"  ❌ Hatalı   : {hata}")
+    print(f"  📁 Klasör   : {hedef_klasor}")
+    print(f"{'═'*50}{RS}")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(ana_islem())
+    except KeyboardInterrupt:
+        print(f"\n{R}👋 Kapatıldı.{RS}")
+    except Exception as e:
+        print(f"\n{R}Beklenmedik hata: {e}{RS}")
+TTTG
+}
+
+telegram_mode() {  # telegram_mode [LINK] : oturum, API bilgisi ve hafiza ~/.telegram-indir icinde kalir
+    command -v python3 >/dev/null 2>&1 || { echo "❌ Python yok:  pkg install python"; return 1; }
+    if ! python3 -c "import telethon" 2>/dev/null; then
+        echo "📦 Telethon kuruluyor..."
+        pip install -q telethon || { echo "❌ Telethon kurulamadı. İnterneti kontrol et."; return 1; }
+    fi
+    tg_py_yaz
+    ( cd "$HOME/.telegram-indir" && TG_OUT="$DOWNLOAD_DIR/Telegram" TG_LINK="$1" python3 telegram_downloader.py )
+    local rc=$?
+    echo
+    echo "🖼  Galeri taranıyor..."
+    media_scan
+    return $rc
+}
+
+# ---------------------------------------------------------------- baslangic
+mkdir -p "$DOWNLOAD_DIR"
+cover_refresh
+tg_links
+case "${0##*/}" in
+    telegram|telegram-indir) clear; banner; wake_ile_calistir telegram_mode "$RAW_INPUT"; exit $? ;;
+esac
+
+if [ -z "$RAW_INPUT" ]; then
+    # manuel mod
+    clear; banner
+    check_update
+    menu_main
+    exit 0
+fi
+
+# paylasim (otomatik) modu: soru sormaz
+clear
+banner
+check_update
+URL=$(extract_url "$RAW_INPUT")
+if [ -z "$URL" ]; then echo "Hata: URL alınamadı."; pause; exit 1; fi
+if is_tg_url "$URL"; then wake_ile_calistir telegram_mode "$URL"; echo; pause; exit 0; fi
+echo "Gelen link: $URL"
+notify "İndirme başlatılıyor..."
+
+TYPE=video
+if echo "$URL" | grep -Eq 'tiktok\.com'; then
+    TYPE="$SHARE_TYPE"
+    if echo "$URL" | grep -Eq 'tiktok\.com/@[^/]+/collection/'; then
+        saved=$(col_field "$(col_id_from_url "$URL")" 4)
+        case "$saved" in video|audio|both) TYPE="$saved" ;; esac
+    fi
+fi
+case "$TYPE" in video|audio|both) ;; *) TYPE=video ;; esac
+
+kuyruk_paylas "$URL" "$TYPE"
